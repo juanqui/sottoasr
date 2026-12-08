@@ -2,7 +2,26 @@
   import { onMount } from 'svelte';
   import { normalizedAwsTranscribe, settingsStore } from '../stores/settings.svelte';
   import { getAwsTranscribeOptions, openUrl, testAwsTranscribe } from '../utils/tauri';
+  import SettingsToggle from './settings-toggle.svelte';
   import type { AwsTranscribeOptions, AwsTranscribeSettings } from '../utils/tauri';
+
+  const LOCAL_ASR_LANGUAGES: ReadonlyArray<{ code: string; label: string }> = [
+    { code: 'auto', label: 'Auto-detect' },
+    { code: 'en', label: 'English' },
+    { code: 'es', label: 'Spanish' },
+    { code: 'fr', label: 'French' },
+    { code: 'de', label: 'German' },
+    { code: 'it', label: 'Italian' },
+    { code: 'pt', label: 'Portuguese' },
+    { code: 'nl', label: 'Dutch' },
+    { code: 'pl', label: 'Polish' },
+    { code: 'el', label: 'Greek' },
+    { code: 'ar', label: 'Arabic' },
+    { code: 'ja', label: 'Japanese' },
+    { code: 'zh', label: 'Chinese' },
+    { code: 'vi', label: 'Vietnamese' },
+    { code: 'ko', label: 'Korean' },
+  ];
 
   const DATA_USE_URL = 'https://docs.aws.amazon.com/transcribe/latest/dg/opt-out.html';
   const PRICING_URL = 'https://aws.amazon.com/transcribe/pricing/';
@@ -80,13 +99,36 @@
     <label class="mode-option"><input type="radio" name="speech-engine" value="local"
       checked={!cloud}
       onchange={() => settingsStore.update('speech_engine', 'local')} />
-      <span><strong>On this Mac</strong><span class="mode-hint">Parakeet Ultra. The audio stays on this Mac.</span></span></label>
+      <span><strong>On this Mac</strong><span class="mode-hint">Cohere Transcribe 2.0 Nano. 14 languages, built-in filler removal. The audio stays on this Mac.</span></span></label>
     <label class="mode-option"><input type="radio" name="speech-engine" value="aws_transcribe"
       checked={cloud}
       onchange={() => settingsStore.update('speech_engine', 'aws_transcribe')} />
       <span><strong>AWS Transcribe</strong><span class="mode-hint">A cloud service of Amazon Web Services. Uses less memory. Needs an AWS account and an internet connection.</span></span></label>
   </div>
-  {#if cloud}
+  {#if !cloud}
+    <div class="local-options">
+      <label class="setting-field">
+        <span class="field-label">Language</span>
+        <select
+          class="setting-select"
+          aria-label="Local speech recognition language"
+          value={settingsStore.current.local_language}
+          onchange={(event) => settingsStore.update('local_language', event.currentTarget.value)}
+        >
+          {#each LOCAL_ASR_LANGUAGES as option (option.code)}
+            <option value={option.code}>{option.label}</option>
+          {/each}
+        </select>
+      </label>
+      <p class="setting-hint">Auto-detect works across all 14 supported languages. Choosing your primary language improves accuracy on very short clips.</p>
+      <SettingsToggle
+        label="Built-in filler removal"
+        hint="Remove filler words (um, uh) and stutters directly in Cohere Transcribe 2.0 Nano with zero extra memory or latency."
+        checked={settingsStore.current.local_transcript_mode === 'clean'}
+        onchange={(checked) => settingsStore.update('local_transcript_mode', checked ? 'clean' : 'verbatim')}
+      />
+    </div>
+  {:else}
     <div class="aws-options">
       <label class="setting-field">
         <span class="field-label">AWS profile</span>
@@ -158,6 +200,7 @@
 </section>
 
 <style>
+  .local-options { border-top:1px solid var(--border); margin-top:16px; padding-top:16px; }
   .aws-options { border-top:1px solid var(--border); margin-top:16px; padding-top:16px; }
   .aws-options input { display:block; margin-top:6px; width:100%; box-sizing:border-box; border:1px solid var(--border); background:var(--input-bg); color:var(--text-bright); padding:8px 10px; border-radius:8px; font:inherit; font-size:13px; }
   .aws-options input:focus { outline:1px solid var(--accent); }

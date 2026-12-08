@@ -117,6 +117,34 @@ impl AwsBedrockSettings {
 /// which are applied verbatim to the source; the same validator then guards
 /// the reconstructed text. Measured ~4x faster on short windows, lower
 /// cleanup quality; fail-closed identically (bad/missing edits ⇒ raw).
+fn default_auto() -> String {
+    "auto".into()
+}
+
+/// Native transcript mode for Cohere Transcribe 2.0 Nano.
+/// `Verbatim` keeps speech as spoken; `Clean` strips fillers and stutters inside
+/// the speech recognition decoder with zero extra RAM or latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AsrTranscriptMode {
+    #[default]
+    Verbatim,
+    Clean,
+}
+
+impl AsrTranscriptMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Verbatim => "verbatim",
+            Self::Clean => "clean",
+        }
+    }
+}
+
+pub const SUPPORTED_LOCAL_LANGUAGES: &[&str] = &[
+    "auto", "en", "fr", "de", "es", "it", "pt", "nl", "pl", "el", "ar", "ja", "zh", "vi", "ko",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CleanupMode {
@@ -251,6 +279,12 @@ pub struct Settings {
     /// The local model (default) or a cloud service.
     #[serde(default)]
     pub speech_engine: SpeechEngine,
+    /// Language hint for local Cohere Transcribe 2.0 Nano (`"auto"` or ISO-639-1 code).
+    #[serde(default = "default_auto")]
+    pub local_language: String,
+    /// Native transcript mode for Cohere Transcribe 2.0 Nano (`verbatim` or `clean`).
+    #[serde(default)]
+    pub local_transcript_mode: AsrTranscriptMode,
     #[serde(default)]
     pub aws_transcribe: AwsTranscribeSettings,
     /// The local model (default) or a cloud service, for AI cleanup.
@@ -281,6 +315,8 @@ impl Settings {
             .filter(|name| !name.is_empty());
         self.aws_transcribe.normalize();
         self.aws_bedrock.normalize();
+        let lang = self.local_language.trim().to_ascii_lowercase();
+        self.local_language = if lang.is_empty() { "auto".into() } else { lang };
         Ok(())
     }
 
@@ -331,6 +367,9 @@ impl Settings {
                 return Err("Microphone name is invalid".into());
             }
         }
+        if !SUPPORTED_LOCAL_LANGUAGES.contains(&self.local_language.as_str()) {
+            return Err(format!("Unsupported local language '{}'", self.local_language));
+        }
         crate::dictionary::validate(&self.dictionary)?;
         crate::asr::vocabulary::validate(&self.vocabulary)?;
         crate::asr::aws_transcribe::validate(&self.aws_transcribe)?;
@@ -370,6 +409,8 @@ impl Default for Settings {
             history_retention_days: 0,
             audio_retention_days: 0,
             speech_engine: SpeechEngine::default(),
+            local_language: default_auto(),
+            local_transcript_mode: AsrTranscriptMode::default(),
             aws_transcribe: AwsTranscribeSettings::default(),
             cleanup_engine: CleanupEngine::default(),
             aws_bedrock: AwsBedrockSettings::default(),

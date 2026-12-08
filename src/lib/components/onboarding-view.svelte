@@ -241,8 +241,8 @@
         <div class="feature">
           <span class="feature-icon">🌍</span>
           <div>
-            <strong>25 Languages</strong>
-            <span>Auto-detected from your speech</span>
+            <strong>14 Languages</strong>
+            <span>Auto-detected or set in Settings</span>
           </div>
         </div>
       </div>
@@ -358,7 +358,7 @@
       </div>
 
       <p class="note">
-        This downloads the Parakeet Ultra speech recognition model (about 630 MB).
+        This downloads the Cohere Transcribe 2.0 Nano speech recognition model (about 530 MB).
         <br />First-time setup may take 1-2 minutes depending on your internet speed.
         <br />Models are cached locally for instant startup next time.
       </p>

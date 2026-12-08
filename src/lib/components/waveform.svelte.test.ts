@@ -11,7 +11,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-function render(reduceMotion = false) {
+function render(reduceMotion = false, width = 200, height = 28) {
   const frames = new Map<number, FrameRequestCallback>();
   let id = 0;
   const raf = vi.fn((callback: FrameRequestCallback) => { frames.set(++id, callback); return id; });
@@ -24,6 +24,8 @@ function render(reduceMotion = false) {
   vi.stubGlobal('matchMedia', vi.fn(() => media));
   const ctx = { clearRect: vi.fn(), setTransform: vi.fn(), beginPath: vi.fn(), roundRect: vi.fn(), fill: vi.fn(), fillStyle: '' };
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, 'clientWidth', 'get').mockReturnValue(width);
+  vi.spyOn(HTMLCanvasElement.prototype, 'clientHeight', 'get').mockReturnValue(height);
   const props = $state({ active: false, level: 0, sampleId: 0 });
   target = document.createElement('div'); document.body.append(target);
   component = mount(Waveform, { target, props }); flushSync();

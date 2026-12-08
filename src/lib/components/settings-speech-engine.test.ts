@@ -31,13 +31,20 @@ function choose(label:string, value:string) { const element = select(label); ele
 function type(label:string, value:string) { const element = field<HTMLInputElement>(label)!; element.value = value; element.dispatchEvent(new Event('input', { bubbles:true })); flushSync(); }
 const profileListed = () => vi.waitFor(() => expect(labels('AWS profile')).toContain('work'));
 
-it('shows only the two engines in local mode and reads no AWS files', () => {
+it('shows local Cohere options in local mode and reads no AWS files', () => {
   render();
   expect(engine('local').checked).toBe(true);
   expect(engine('aws_transcribe').checked).toBe(false);
-  expect(target.textContent).toContain('Parakeet Ultra. The audio stays on this Mac.');
-  expect(target.querySelector('select')).toBeNull();
-  expect(target.querySelector('input:not([type="radio"])')).toBeNull();
+  expect(target.textContent).toContain('Cohere Transcribe 2.0 Nano.');
+  expect(select('Language').value).toBe('auto');
+  choose('Language', 'es');
+  expect(settingsStore.current.local_language).toBe('es');
+  const fillerToggle = Array.from(target.querySelectorAll('label'))
+    .find((label) => label.textContent?.includes('Built-in filler removal'))!
+    .querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(fillerToggle.checked).toBe(false);
+  fillerToggle.click(); flushSync();
+  expect(settingsStore.current.local_transcript_mode).toBe('clean');
   expect(button('Test connection')).toBeUndefined();
   expect(getAwsTranscribeOptions).not.toHaveBeenCalled();
 });
@@ -75,7 +82,7 @@ it('shows the AWS options after AWS Transcribe is selected and writes each one t
   // Going back to the local engine keeps the AWS values for later.
   engine('local').click(); flushSync();
   expect(settingsStore.current.speech_engine).toBe('local');
-  expect(target.querySelector('select')).toBeNull();
+  expect(field('AWS profile')).toBeNull();
   expect(settingsStore.current.aws_transcribe).toEqual({ profile:'work', region:'us-east-1', language:'de-DE', vocabulary_name:'medical-terms' });
 });
 

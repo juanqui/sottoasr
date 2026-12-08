@@ -201,7 +201,9 @@ it('keeps a saved microphone that is not connected and marks it unavailable', as
   vi.mocked(getSettings).mockResolvedValue({ ...createDefaultSettings(), input_device:'USB Microphone' });
   await render(); button('Dictation').click();
   await vi.waitFor(() => expect(target.textContent).toContain('not connected')); flushSync();
-  const select = target.querySelector<HTMLSelectElement>('select')!;
+  const select = Array.from(target.querySelectorAll('label.setting-field'))
+    .find((item) => item.querySelector('.field-label')?.textContent === 'Microphone')!
+    .querySelector<HTMLSelectElement>('select')!;
   expect(Array.from(select.options).map((option) => option.textContent)).toEqual(['System default (MacBook Pro Microphone)', 'MacBook Pro Microphone', 'USB Microphone (not connected)']);
   expect(select.value).toBe('USB Microphone');
   expect(settingsStore.dirty).toBe(false);
@@ -256,7 +258,7 @@ it('lets a user of AWS Bedrock remove the local cleanup model', async () => {
   await vi.waitFor(() => expect(button('Remove cleanup model')).toBeDefined());
   expect(button('Remove cleanup model').disabled).toBe(false);
   // The window does not say that the text stays on the Mac.
-  expect(target.textContent).toContain('Speech recognition uses Parakeet Ultra. AI cleanup uses AWS Bedrock. SottoASR sends dictation text to AWS. History and kept recordings stay on your Mac.');
+  expect(target.textContent).toContain('Speech recognition uses Cohere Transcribe 2.0 Nano. AI cleanup uses AWS Bedrock. SottoASR sends dictation text to AWS. History and kept recordings stay on your Mac.');
   expect(target.textContent).not.toContain('transcripts stay on your Mac');
   expect(target.textContent).not.toContain('Turn off cleanup and Save before removing its model.');
   // The local engine in the draft uses the model.

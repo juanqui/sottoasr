@@ -1,15 +1,21 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { getVersion } from '@tauri-apps/api/app';
   import appIcon from '../../assets/app-icon.png';
 
   let version = $state('');
-  getVersion().then(v => version = v);
+  onMount(() => {
+    let disposed = false;
+    void getVersion().then((v) => { if (!disposed) version = v; }).catch(() => {});
+    return () => { disposed = true; };
+  });
 
   const sections = [
     {
       title: 'Speech Recognition',
       items: [
-        { name: 'Moondream Parakeet Ultra', desc: 'ASR model, 600M params, 25 languages', license: 'CC-BY-4.0' },
+        { name: 'Cohere Transcribe 2.0 Nano', desc: 'Default ASR model, 450M params, 14 languages', license: 'Apache-2.0' },
+        { name: 'Moondream Parakeet Ultra', desc: 'Fallback ASR model, 600M params, 25 languages', license: 'CC-BY-4.0' },
         { name: 'NVIDIA Parakeet TDT v3', desc: 'Base model of Parakeet Ultra', license: 'CC-BY-4.0' },
         { name: 'FluidAudio', desc: 'CoreML/ANE inference engine (Swift)', license: 'Apache-2.0' },
         { name: 'parakeet-rs', desc: 'ONNX Runtime Rust bindings', license: 'MIT' },

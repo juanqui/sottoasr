@@ -57,16 +57,23 @@ const LOCAL_ONLY: &str = "Vocabulary assistance works with the local speech mode
 async fn status(state: &AppState) -> Result<VocabularyStatus, String> {
     let downloaded = tokio::task::spawn_blocking(cached_model_available)
         .await.map_err(|error| format!("Unable to inspect vocabulary model: {error}"))?;
-    let local = !state.cloud_speech();
+    let supported_engine = !state.cloud_speech() && crate::asr::model::selected_model_supports_vocabulary();
     let runtime = state.vocabulary_runtime.lock().unwrap_or_else(|error| error.into_inner());
     Ok(VocabularyStatus {
-        supported: cfg!(feature = "asr-fluidaudio") && local,
+        supported: cfg!(feature = "asr-fluidaudio") && supported_engine,
         downloaded,
-        loaded: runtime.loaded && local,
-        preparing: runtime.preparing && local,
+        loaded: runtime.loaded && supported_engine,
+        preparing: runtime.preparing && supported_engine,
         download_size_mb: DOWNLOAD_SIZE_MB,
-        error: runtime.error.clone().filter(|_| local),
+        error: runtime.error.clone().filter(|_| supported_engine),
     })
+}
+
+pub async fn emit_status(app: &AppHandle) {
+    let state: State<'_, AppState> = app.state();
+    if let Ok(current) = status(&state).await {
+        let _ = app.emit("vocabulary-status", current);
+    }
 }
 
 #[tauri::command]
@@ -82,6 +89,9 @@ pub async fn prepare_vocabulary_model(app: AppHandle, state: State<'_, AppState>
     if state.cloud_speech() {
         return Err(LOCAL_ONLY.into());
     }
+    if !crate::asr::model::selected_model_supports_vocabulary() {
+        return Err("Audio-assisted vocabulary is unavailable with Cohere Transcribe 2.0 Nano. Exact dictionary replacements still work.".into());
+    }
     if state.vocabulary_terms.lock().unwrap_or_else(|error| error.into_inner()).is_empty() {
         return Err("Save at least one vocabulary term before preparing its model".into());
     }
@@ -91,7 +101,7 @@ pub async fn prepare_vocabulary_model(app: AppHandle, state: State<'_, AppState>
 
 fn start_preparation(app: AppHandle, allow_download: bool) {
     let state: State<'_, AppState> = app.state();
-    if state.cloud_speech() {
+    if state.cloud_speech() || !crate::asr::model::selected_model_supports_vocabulary() {
         return;
     }
     {
@@ -183,6 +193,19 @@ pub fn settings_saved(app: AppHandle, previous: &Settings, current: &Settings) {
 /// Startup restores an existing auxiliary model without requesting a download.
 pub fn restore_cached(app: AppHandle) {
     let state: State<'_, AppState> = app.state();
+    if !crate::asr::model::selected_model_supports_vocabulary() {
+        {
+            let mut runtime = state.vocabulary_runtime.lock().unwrap_or_else(|error| error.into_inner());
+            runtime.loaded = false;
+            runtime.preparing = false;
+            runtime.error = None;
+        }
+        let app_clone = app.clone();
+        tauri::async_runtime::spawn(async move {
+            emit_status(&app_clone).await;
+        });
+        return;
+    }
     if !state.vocabulary_terms.lock().unwrap_or_else(|error| error.into_inner()).is_empty() {
         start_preparation(app, false);
     }
@@ -234,8 +257,8 @@ mod tests {
             runtime.error = Some("The vocabulary model is not fully downloaded.".into());
         }
         let local = status(&state).await.unwrap();
-        assert_eq!(local.supported, cfg!(feature = "asr-fluidaudio"));
-        assert!(local.loaded && local.error.is_some());
+        assert_eq!(local.supported, cfg!(feature = "asr-fluidaudio") && crate::asr::model::selected_model_supports_vocabulary());
+        assert_eq!(local.loaded, local.supported);
 
         state.cloud_speech.store(true, Ordering::SeqCst);
         let cloud = status(&state).await.unwrap();

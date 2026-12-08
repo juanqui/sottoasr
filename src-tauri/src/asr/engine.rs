@@ -29,6 +29,17 @@ pub trait AsrEngine: Send {
         self.transcribe_file(path)
     }
 
+    /// Transcribe with optional vocabulary, language hint, and native transcript mode.
+    fn transcribe_file_with_options(
+        &mut self,
+        path: &str,
+        terms: &[String],
+        _language: &str,
+        _transcript_mode: crate::models::AsrTranscriptMode,
+    ) -> Result<AsrResult, String> {
+        self.transcribe_file_with_vocabulary(path, terms)
+    }
+
     fn install_vocabulary(&mut self, _model: PreparedVocabulary) -> Result<(), String> {
         Err("Vocabulary assistance is unavailable for this ASR backend".into())
     }

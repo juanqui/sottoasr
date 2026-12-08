@@ -14,7 +14,7 @@
 +    /// Commits used instead of `main`, keyed by upstream repository path. The
 +    /// application verifies the files it loads against a manifest of these commits.
 +    static let pinnedRevisions: [String: String] = [
-+        "FluidInference/parakeet-ultra-coreml": "95eaa59a39d4394f047a4dc5cce480388a60d1b6",
++        "FluidInference/cohere-transcribe-2.0-nano-coreml": "e662d2c9cf781c4a6303f023d99999e8acfcbe87",
 +        "FluidInference/parakeet-ctc-110m-coreml": "accdafd8cf8a2ff1cabe3c11e54416b405d409aa",
 +    ]
 +

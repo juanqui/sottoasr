@@ -22,20 +22,29 @@ MANIFEST = REPO / 'src-tauri/vendor/fluidaudio-rs/model-manifest.json'
 HUB = 'https://huggingface.co'
 
 # Files the bridge loads: every file inside these CoreML bundles, plus these files.
-# `previous_speech` is never downloaded again: an installation that has it keeps
-# dictating with it until `speech` is downloaded and verified.
-SPEECH_BUNDLES = ['Preprocessor.mlmodelc', 'Encoder.mlmodelc', 'Decoder.mlmodelc', 'JointDecisionv3.mlmodelc']
+# `previous_speech` (Parakeet Ultra) and `legacy_speech` (Parakeet TDT v3) are never
+# downloaded again: an installation that has one keeps dictating with it until
+# `speech` (Cohere Transcribe 2.0 Nano) is downloaded and verified.
+COHERE_BUNDLES = ['cohere_encoder.mlmodelc', 'cohere_decoder_cache_external_v3.mlmodelc']
+PARAKEET_BUNDLES = ['Preprocessor.mlmodelc', 'Encoder.mlmodelc', 'Decoder.mlmodelc', 'JointDecisionv3.mlmodelc']
 MODELS = {
     'speech': {
-        'repository': 'FluidInference/parakeet-ultra-coreml',
-        'directory': 'parakeet-ultra',
-        'bundles': SPEECH_BUNDLES,
-        'files': ['parakeet_vocab.json'],
+        'repository': 'FluidInference/cohere-transcribe-2.0-nano-coreml',
+        'subpath': 'q8',
+        'directory': 'cohere-transcribe-2.0-nano/q8',
+        'bundles': COHERE_BUNDLES,
+        'files': ['vocab.json'],
     },
     'previous_speech': {
+        'repository': 'FluidInference/parakeet-ultra-coreml',
+        'directory': 'parakeet-ultra',
+        'bundles': PARAKEET_BUNDLES,
+        'files': ['parakeet_vocab.json'],
+    },
+    'legacy_speech': {
         'repository': 'FluidInference/parakeet-tdt-0.6b-v3-coreml',
         'directory': 'parakeet-tdt-0.6b-v3',
-        'bundles': SPEECH_BUNDLES,
+        'bundles': PARAKEET_BUNDLES,
         'files': ['parakeet_vocab.json'],
     },
     'vocabulary': {
@@ -69,7 +78,22 @@ def git_blob_id(data):
 
 def build(model, revision, cache):
     repository = model['repository']
-    entries = {item['path']: item for item in tree(repository, revision) if item.get('type') == 'file'}
+    subpath = model.get('subpath')
+    prefix = f'{subpath}/' if subpath else ''
+    raw_entries = tree(repository, revision)
+    entries = {}
+    for item in raw_entries:
+        if item.get('type') != 'file':
+            continue
+        remote_path = item['path']
+        if prefix:
+            if not remote_path.startswith(prefix):
+                continue
+            local_path = remote_path[len(prefix):]
+        else:
+            local_path = remote_path
+        entries[local_path] = (remote_path, item)
+
     wanted = sorted(path for path in entries
                     if path in model['files'] or any(path.startswith(bundle + '/') for bundle in model['bundles']))
     missing = [path for path in model['files'] if path not in entries]
@@ -78,7 +102,7 @@ def build(model, revision, cache):
         raise SystemExit(f'{repository}@{revision} lacks {", ".join(missing)}')
     files = []
     for path in wanted:
-        entry = entries[path]
+        remote_path, entry = entries[path]
         local = cache / model['directory'] / path if cache else None
         if 'lfs' in entry:
             sha256 = entry['lfs']['oid']
@@ -88,9 +112,9 @@ def build(model, revision, cache):
             if local:
                 data = local.read_bytes()
             else:
-                data = get(f'{HUB}/{repository}/resolve/{revision}/{urllib.parse.quote(path)}')[0]
+                data = get(f'{HUB}/{repository}/resolve/{revision}/{urllib.parse.quote(remote_path)}')[0]
             if git_blob_id(data) != entry['oid']:
-                raise SystemExit(f'{path} bytes differ from {repository}@{revision}')
+                raise SystemExit(f'{remote_path} bytes differ from {repository}@{revision}')
             sha256 = hashlib.sha256(data).hexdigest()
         files.append({'path': path, 'size': entry['size'], 'sha256': sha256})
     return {'repository': repository, 'revision': revision, 'directory': model['directory'], 'files': files}

@@ -2,6 +2,27 @@
 
 All notable changes to SottoASR are documented in this file.
 
+## [0.15.0] — 2026-12-07
+
+**Cohere Transcribe 2.0 Nano** (CoreML / Apple Neural Engine, Apache-2.0) is now SottoASR's default local speech recognition model, replacing Parakeet Ultra with dramatically lower word error rates across English, Spanish, and 12 additional languages (14 languages total) and built-in filler removal.
+
+### Added
+- **Cohere Transcribe 2.0 Nano (CoreML q8, ~530 MB):** Pinned to HuggingFace commit `e662d2c9` with full SHA-256 verification in `model-manifest.json`, running both encoder and static KV-cache decoder on Apple Neural Engine (`.cpuAndNeuralEngine`).
+- **Local language selection & built-in filler removal:** In **Settings → Dictation → Speech recognition** ("On this Mac"), choose `Auto-detect` or any of the 14 supported languages (improves accuracy on short clips), and toggle **Built-in filler removal** (`clean` transcript mode) to strip "um"/"uh" and stutters directly inside speech recognition with zero extra memory or latency.
+- **Zero-downtime background upgrade & unused model cleanup:** Existing installations with Parakeet Ultra (`v0.12–v0.14`) or Parakeet TDT v3 (pre-`v0.12`) keep dictating immediately at launch while Cohere Transcribe 2.0 Nano downloads and verifies in the background, switching automatically when idle. Once active and verified, Settings offers one-click confirmed deletion of unused previous Parakeet models (`parakeet-ultra`, `parakeet-tdt-0.6b-v3`, legacy `parakeet-tdt-0.6b-v3-coreml`, and the Parakeet-only CTC vocabulary model) to reclaim disk space.
+
+### Changed
+- Upgraded vendored FluidAudio bridge to commit `5ce73147` (merging upstream PR #1234 with Cohere Transcribe 2.0 Nano CoreML support), with reusable `CoherePipeline` mel/FFT setup and cached Parakeet `VocabularyRescorer` reuse.
+- Audio-assisted CTC vocabulary is disabled while Cohere Transcribe 2.0 Nano is active (exact dictionary replacements continue to apply); Parakeet fallback sessions continue supporting CTC vocabulary.
+
+### Fixed
+- Fixed overlay waveform bar width/gap calculation to prevent clipping on narrow viewports and skip zero-size canvas draws.
+- Guarded `getVersion()` state updates in the About window against post-unmount updates.
+
+### Infrastructure
+- Extended `scripts/check-model-manifest.py` and `model-manifest.json` with subpath support (`q8/`) and SHA-256 verification across all four pinned models (`speech`, `previous_speech`, `legacy_speech`, `vocabulary`).
+- Added Cohere Transcribe 2.0 Nano benchmark evaluation report in `docs/research/2026-12-07-cohere-transcribe-2-nano-evaluation.md`.
+
 ## [0.14.0] — 2026-11-20
 
 SottoASR can use Amazon Bedrock in place of the local AI cleanup model. This engine is optional and off by default: SottoASR stays local by default.

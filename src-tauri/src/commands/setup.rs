@@ -207,8 +207,10 @@ pub async fn redownload_speech_model(
 /// as a fallback after the switch to the current one. Returns the bytes
 /// freed. It does not take the engine lock, so dictation is not held up.
 #[tauri::command]
-pub async fn delete_previous_speech_model(state: State<'_, AppState>) -> Result<u64, String> {
-    delete_previous(&state, model::delete_previous_speech_model).await
+pub async fn delete_previous_speech_model(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
+    let freed = delete_previous(&state, model::delete_previous_speech_model).await?;
+    crate::commands::vocabulary::emit_status(&app).await;
+    Ok(freed)
 }
 
 async fn delete_previous(

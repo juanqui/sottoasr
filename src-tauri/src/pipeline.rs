@@ -380,12 +380,16 @@ pub async fn transcribe_with_deadline(
             _ => MODEL_LOADING_ERROR.into(),
         });
     }
+    let (language, transcript_mode) = {
+        let settings = state.settings.lock().await;
+        (settings.local_language.clone(), settings.local_transcript_mode)
+    };
     let deadline = ASR_BASE_DEADLINE + Duration::from_millis(duration_ms / 2);
     let returned = Arc::new(AtomicBool::new(false));
     let release = StuckRelease { returned: Arc::clone(&returned), stuck: Arc::clone(&state.asr_stuck) };
     let call = crate::asr::engine::with_engine(&state.asr_engine, move |engine| {
         let _release = release;
-        engine.transcribe_file_with_vocabulary(&path, &vocabulary)
+        engine.transcribe_file_with_options(&path, &vocabulary, &language, transcript_mode)
     });
     match tokio::time::timeout(deadline, call).await {
         Ok(result) => result,

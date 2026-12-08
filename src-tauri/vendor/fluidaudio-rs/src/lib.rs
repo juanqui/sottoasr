@@ -14,10 +14,12 @@ extern "C" {
     fn sotto_asr_destroy(handle: *mut c_void);
     fn sotto_asr_download(directory: *const c_char, error: *mut *mut c_char) -> i32;
     fn sotto_asr_initialize(handle: *mut c_void, directory: *const c_char, error: *mut *mut c_char) -> i32;
-    fn sotto_asr_transcribe(
+    fn sotto_asr_transcribe_with_options(
         handle: *mut c_void,
         path: *const c_char,
         terms: *const c_char,
+        language: *const c_char,
+        transcript_mode: *const c_char,
         text: *mut *mut c_char,
         candidates: *mut *mut c_char,
         duration: *mut f64,
@@ -167,10 +169,20 @@ impl FluidAudio {
     }
 
     pub fn transcribe_file(&mut self, path: impl AsRef<Path>) -> Result<AsrResult, String> {
-        self.transcribe_file_with_vocabulary(path, &[])
+        self.transcribe_file_with_options(path, &[], None, None)
     }
 
     pub fn transcribe_file_with_vocabulary(&mut self, path: impl AsRef<Path>, terms: &[String]) -> Result<AsrResult, String> {
+        self.transcribe_file_with_options(path, terms, None, None)
+    }
+
+    pub fn transcribe_file_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        terms: &[String],
+        language: Option<&str>,
+        transcript_mode: Option<&str>,
+    ) -> Result<AsrResult, String> {
         if !self.ready {
             return Err("FluidAudio is not initialized".into());
         }
@@ -182,18 +194,32 @@ impl FluidAudio {
             CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "Invalid audio path")?;
         let terms = CString::new(serde_json::to_string(terms).map_err(|error| error.to_string())?)
             .map_err(|_| "Invalid vocabulary")?;
+        let c_language = match language {
+            Some(lang) if !lang.trim().is_empty() => {
+                Some(CString::new(lang.trim()).map_err(|_| "Invalid language code")?)
+            }
+            _ => None,
+        };
+        let c_mode = match transcript_mode {
+            Some(mode) if !mode.trim().is_empty() => {
+                Some(CString::new(mode.trim()).map_err(|_| "Invalid transcript mode")?)
+            }
+            _ => None,
+        };
         let mut text = std::ptr::null_mut();
         let mut candidates = std::ptr::null_mut();
         let mut error = std::ptr::null_mut();
         let mut duration = 0.0;
         let mut processing_time = 0.0;
-        // SAFETY: handle is exclusively borrowed, the path lives through this
+        // SAFETY: handle is exclusively borrowed, C strings live through this
         // synchronous call, and all output pointers refer to writable storage.
         let status = unsafe {
-            sotto_asr_transcribe(
+            sotto_asr_transcribe_with_options(
                 self.handle.as_ptr(),
                 path.as_ptr(),
                 terms.as_ptr(),
+                c_language.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_mode.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 &mut text,
                 &mut candidates,
                 &mut duration,

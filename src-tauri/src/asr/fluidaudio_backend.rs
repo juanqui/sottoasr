@@ -57,7 +57,7 @@ impl FluidAudioEngine {
             return Err("ASR initialization completed but ASR is not available".into());
         }
 
-        log::info!("FluidAudio 0.18.3 ready ({name}, CoreML/ANE)");
+        log::info!("FluidAudio ready ({name}, CoreML/ANE)");
         self.ready = true;
         Ok(())
     }
@@ -102,19 +102,43 @@ impl AsrEngine for FluidAudioEngine {
     }
 
     fn transcribe_file_with_vocabulary(&mut self, path: &str, terms: &[String]) -> Result<AsrResult, String> {
+        self.transcribe_file_with_options(path, terms, "auto", crate::models::AsrTranscriptMode::Verbatim)
+    }
+
+    fn transcribe_file_with_options(
+        &mut self,
+        path: &str,
+        terms: &[String],
+        language: &str,
+        transcript_mode: crate::models::AsrTranscriptMode,
+    ) -> Result<AsrResult, String> {
         let audio = self.audio.as_mut()
             .ok_or("FluidAudio not initialized. Call init() first.")?;
+        let supports_vocab = super::model::selected_model_supports_vocabulary();
         // The SDK reads the vocabulary tokenizer from disk for each boosted
         // dictation. While its folder is being replaced, transcribe unboosted.
-        let files = if terms.is_empty() { None } else { super::model::VOCABULARY_FILES.try_read().ok() };
-        let terms: &[String] = if files.is_some() { terms } else { &[] };
+        let files = if !supports_vocab || terms.is_empty() {
+            None
+        } else {
+            super::model::VOCABULARY_FILES.try_read().ok()
+        };
+        let effective_terms: &[String] = if files.is_some() { terms } else { &[] };
+        let lang_opt = match language.trim() {
+            "" | "auto" => None,
+            other => Some(other),
+        };
+        let mode_opt = (!supports_vocab).then_some(transcript_mode.as_str());
         let started = std::time::Instant::now();
-        let result = audio.transcribe_file_with_vocabulary(path, terms)
+        let result = audio.transcribe_file_with_options(path, effective_terms, lang_opt, mode_opt)
             .map_err(|e| format!("Transcription failed: {e}"))?;
         drop(files);
-        let candidates = serde_json::from_str::<Vec<super::vocabulary::Candidate>>(&result.vocabulary_candidates)
-            .unwrap_or_default();
-        let text = super::vocabulary::apply_candidates(&result.text, terms, &candidates);
+        let text = if supports_vocab && !effective_terms.is_empty() {
+            let candidates = serde_json::from_str::<Vec<super::vocabulary::Candidate>>(&result.vocabulary_candidates)
+                .unwrap_or_default();
+            super::vocabulary::apply_candidates(&result.text, effective_terms, &candidates)
+        } else {
+            result.text.clone()
+        };
         let elapsed = started.elapsed().as_secs_f64();
         Ok(AsrResult {
             unboosted_text: (text != result.text).then_some(result.text),

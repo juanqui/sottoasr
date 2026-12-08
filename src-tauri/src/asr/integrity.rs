@@ -43,6 +43,7 @@ pub struct Manifest {
 struct Bundled {
     speech: Manifest,
     previous_speech: Manifest,
+    legacy_speech: Manifest,
     vocabulary: Manifest,
 }
 
@@ -51,16 +52,21 @@ static BUNDLED: LazyLock<Bundled> = LazyLock::new(|| {
         .expect("the bundled model manifest is valid; a unit test parses it")
 });
 
-/// The speech model this build downloads and prefers.
+/// The speech model this build downloads and prefers (Cohere Transcribe 2.0 Nano).
 pub fn speech() -> &'static Manifest {
     &BUNDLED.speech
 }
 
-/// The speech model earlier releases downloaded. It is never downloaded
-/// again: an installation that has it keeps dictating with it until `speech`
-/// is downloaded and verified.
+/// The previous default speech model (Parakeet Ultra, v0.12–v0.14). Never
+/// downloaded again; kept serving until `speech` is downloaded and verified.
 pub fn previous_speech() -> &'static Manifest {
     &BUNDLED.previous_speech
+}
+
+/// The earlier default speech model (Parakeet TDT v3, pre-v0.12). Never
+/// downloaded again; kept serving until `speech` is downloaded and verified.
+pub fn legacy_speech() -> &'static Manifest {
+    &BUNDLED.legacy_speech
 }
 
 pub fn vocabulary() -> &'static Manifest {
@@ -890,7 +896,7 @@ mod tests {
     #[test]
     fn bundled_manifest_matches_the_pinned_download_revisions() {
         let patch = include_str!("../../vendor/fluidaudio-rs/patches/model-registry-revision.patch");
-        for manifest in [speech(), previous_speech(), vocabulary()] {
+        for manifest in [speech(), previous_speech(), legacy_speech(), vocabulary()] {
             assert_eq!(manifest.revision.len(), 40);
             let mut paths: Vec<_> = manifest.files.iter().map(|file| file.path.as_str()).collect();
             paths.sort_unstable();
@@ -902,12 +908,15 @@ mod tests {
             assert!(patch.contains(&format!("\"{}\": \"{}\"", manifest.repository, manifest.revision)),
                 "{} is not pinned to the manifest revision", manifest.repository);
         }
-        // The previous model is only verified and loaded, never downloaded.
+        // Previous/legacy models are only verified and loaded, never downloaded.
         assert!(!patch.contains(&previous_speech().repository));
-        assert_eq!(speech().directory, "parakeet-ultra");
-        assert_eq!(previous_speech().directory, "parakeet-tdt-0.6b-v3");
+        assert!(!patch.contains(&legacy_speech().repository));
+        assert_eq!(speech().directory, "cohere-transcribe-2.0-nano/q8");
+        assert_eq!(previous_speech().directory, "parakeet-ultra");
+        assert_eq!(legacy_speech().directory, "parakeet-tdt-0.6b-v3");
         assert_eq!(vocabulary().directory, "parakeet-ctc-110m-coreml");
-        for manifest in [speech(), previous_speech()] {
+        assert!(speech().files.iter().any(|file| file.path == "vocab.json"));
+        for manifest in [previous_speech(), legacy_speech()] {
             assert!(manifest.files.iter().any(|file| file.path == "parakeet_vocab.json"));
         }
         assert!(vocabulary().files.iter().any(|file| file.path == "tokenizer.json"));

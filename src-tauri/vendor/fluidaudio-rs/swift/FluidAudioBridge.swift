@@ -56,20 +56,85 @@ private final class VocabularyModels {
 // making another call. Swift actors own all model and decoder work.
 private final class AsrBridge {
     var manager: AsrManager?
-    var vocabulary: VocabularyModels?
+    var cohereModels: CoherePipeline.LoadedModels?
+    private var coherePipeline: CoherePipeline?
+    var vocabulary: VocabularyModels? {
+        didSet { cachedRescorer = nil }
+    }
+    private var cachedRescorer: (
+        terms: [String],
+        directory: URL,
+        vocabulary: CustomVocabularyContext,
+        spotter: CtcKeywordSpotter,
+        rescorer: VocabularyRescorer
+    )?
 
-    func unloadVocabulary() { vocabulary = nil }
+    func unloadVocabulary() {
+        vocabulary = nil
+        cachedRescorer = nil
+    }
 
     func initialize(at directory: URL) throws {
         try waitForAsync {
-            let models = try AsrCache.load(at: directory)
-            let manager = AsrManager()
-            try await manager.loadModels(models)
-            self.manager = manager
+            // Release any previously loaded model first so peak RAM stays ~1 model.
+            self.manager = nil
+            self.cohereModels = nil
+            switch try await AsrCache.load(at: directory) {
+            case .cohere(let models):
+                self.unloadVocabulary()
+                self.cohereModels = models
+                if self.coherePipeline == nil {
+                    self.coherePipeline = CoherePipeline()
+                }
+            case .parakeet(let models):
+                let manager = AsrManager()
+                try await manager.loadModels(models)
+                self.manager = manager
+            }
         }
     }
 
-    func transcribe(_ path: String, terms: [String]) throws -> (String, Double, Double, String) {
+    func transcribe(
+        _ path: String,
+        terms: [String],
+        language: String?,
+        transcriptMode: String?
+    ) throws -> (String, Double, Double, String) {
+        if let cohereModels = self.cohereModels {
+            return try waitForAsync {
+                let url = URL(fileURLWithPath: path)
+                let file = try AVAudioFile(forReading: url)
+                let duration = Double(file.length) / file.processingFormat.sampleRate
+                let samples = try AudioConverter().resampleAudioFile(url)
+
+                let cohereLanguage: CohereAsrConfig.Language?
+                if let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !raw.isEmpty, raw != "auto"
+                {
+                    cohereLanguage = CohereAsrConfig.Language(rawValue: raw)
+                } else {
+                    cohereLanguage = nil
+                }
+
+                let mode: CohereAsrConfig.TranscriptMode
+                if transcriptMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "clean" {
+                    mode = .clean
+                } else {
+                    mode = .verbatim
+                }
+
+                let pipeline = self.coherePipeline ?? CoherePipeline()
+                self.coherePipeline = pipeline
+                let result = try await pipeline.transcribeLong(
+                    audio: samples,
+                    models: cohereModels,
+                    language: cohereLanguage,
+                    transcriptMode: mode
+                )
+                return (result.text, duration, result.totalSeconds, "[]")
+            }
+        }
+
         guard let manager else {
             throw NSError(domain: "SottoASR", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "ASR has not been initialized"])
@@ -81,11 +146,6 @@ private final class AsrBridge {
             // Never carry predictor state from a previous independent recording.
             var state = try TdtDecoderState()
             let vocabularyModels = terms.isEmpty ? nil : self.vocabulary
-            // At or below its streaming threshold, AsrManager.transcribe(url)
-            // decodes the whole file with this same stateless converter and
-            // passes the samples on, so one decode here feeds both consumers
-            // identical input. Longer files stream from disk through another
-            // converter; they keep the file path and decode again for the spotter.
             let config = ASRConfig.default
             let estimatedSamples = Int((Double(file.length)
                 * (Double(config.sampleRate) / file.processingFormat.sampleRate)).rounded(.up))
@@ -105,20 +165,35 @@ private final class AsrBridge {
                 // Auxiliary failures preserve the complete original ASR result.
                 // Only candidate evidence crosses FFI; Rust owns the acceptance policy.
                 do {
-                    let models = vocabularyModels.models
-                    let tokenizer = vocabularyModels.tokenizer
-                    let vocabularyTerms = terms.compactMap { term -> CustomVocabularyTerm? in
-                        let ids = tokenizer.encode(term)
-                        guard !ids.isEmpty, !ids.contains(0),
-                              term.allSatisfy({ $0.isLetter || $0 == " " }) else { return nil }
-                        return CustomVocabularyTerm(text: term, ctcTokenIds: ids)
+                    let prepared: (CustomVocabularyContext, CtcKeywordSpotter, VocabularyRescorer)?
+                    if let cached = self.cachedRescorer,
+                       cached.terms == terms,
+                       cached.directory == vocabularyModels.directory
+                    {
+                        prepared = (cached.vocabulary, cached.spotter, cached.rescorer)
+                    } else {
+                        let models = vocabularyModels.models
+                        let tokenizer = vocabularyModels.tokenizer
+                        let vocabularyTerms = terms.compactMap { term -> CustomVocabularyTerm? in
+                            let ids = tokenizer.encode(term)
+                            guard !ids.isEmpty, !ids.contains(0),
+                                  term.allSatisfy({ $0.isLetter || $0 == " " }) else { return nil }
+                            return CustomVocabularyTerm(text: term, ctcTokenIds: ids)
+                        }
+                        if vocabularyTerms.isEmpty {
+                            self.cachedRescorer = nil
+                            prepared = nil
+                        } else {
+                            let vocabulary = CustomVocabularyContext(terms: vocabularyTerms)
+                            let spotter = CtcKeywordSpotter(models: models, blankId: models.vocabulary.count)
+                            let rescorer = try await VocabularyRescorer.create(spotter: spotter,
+                                vocabulary: vocabulary, config: .init(spotterRescueEnabled: false),
+                                ctcModelDirectory: vocabularyModels.directory)
+                            self.cachedRescorer = (terms, vocabularyModels.directory, vocabulary, spotter, rescorer)
+                            prepared = (vocabulary, spotter, rescorer)
+                        }
                     }
-                    if !vocabularyTerms.isEmpty {
-                        let vocabulary = CustomVocabularyContext(terms: vocabularyTerms)
-                        let spotter = CtcKeywordSpotter(models: models, blankId: models.vocabulary.count)
-                        let rescorer = try await VocabularyRescorer.create(spotter: spotter,
-                            vocabulary: vocabulary, config: .init(spotterRescueEnabled: false),
-                            ctcModelDirectory: vocabularyModels.directory)
+                    if let (vocabulary, spotter, rescorer) = prepared {
                         let samples = try decoded ?? AudioConverter().resampleAudioFile(url)
                         let spotted = try await spotter.spotKeywordsWithLogProbs(
                             audioSamples: samples, customVocabulary: vocabulary)
@@ -218,9 +293,30 @@ public func transcribeFile(
     _ processingTime: UnsafeMutablePointer<Double>,
     _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
 ) -> Int32 {
+    transcribeFileWithOptions(
+        handle, path, terms, nil, nil, text, candidates, duration, processingTime, error
+    )
+}
+
+@_cdecl("sotto_asr_transcribe_with_options")
+public func transcribeFileWithOptions(
+    _ handle: UnsafeMutableRawPointer,
+    _ path: UnsafePointer<CChar>,
+    _ terms: UnsafePointer<CChar>,
+    _ language: UnsafePointer<CChar>?,
+    _ transcriptMode: UnsafePointer<CChar>?,
+    _ text: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+    _ candidates: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+    _ duration: UnsafeMutablePointer<Double>,
+    _ processingTime: UnsafeMutablePointer<Double>,
+    _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+) -> Int32 {
     do {
+        let decodedTerms = try JSONDecoder().decode([String].self, from: Data(String(cString: terms).utf8))
+        let langString = language.map { String(cString: $0) }
+        let modeString = transcriptMode.map { String(cString: $0) }
         let result = try Unmanaged<AsrBridge>.fromOpaque(handle).takeUnretainedValue()
-            .transcribe(String(cString: path), terms: JSONDecoder().decode([String].self, from: Data(String(cString: terms).utf8)))
+            .transcribe(String(cString: path), terms: decodedTerms, language: langString, transcriptMode: modeString)
         guard let copiedText = strdup(result.0) else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
         }

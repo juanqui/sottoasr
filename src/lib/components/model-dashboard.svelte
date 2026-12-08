@@ -128,7 +128,7 @@
 <section class="model-dashboard" aria-label="Model status">
   <article class="model-card" aria-label="Speech recognition model">
     <div class="card-heading"><h2>Speech recognition</h2><span class="model-state {speech.tone}"><i></i>{speech.label}</span></div>
-    <p class="model-name">{asr?.name || 'Parakeet Ultra'}</p>
+    <p class="model-name">{asr?.name || 'Cohere Transcribe 2.0 Nano'}</p>
     <p class="model-detail" role="status">{speech.detail}</p>
     {#if asr?.notice}<p class="model-detail" role="status">{asr.notice}</p>{/if}
     {#if asr?.previous_model && !deleting && !cloud}

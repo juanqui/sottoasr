@@ -89,7 +89,7 @@ fn main() {
         "Sources/FluidAudio/ModelRegistry.swift",
         &manifest.join("patches/model-registry-revision.patch"),
         "8d8d217cd42b79c943f2df5831cf11323533dbbe4032550e50c3ee328e696edd",
-        "3c280a4c459bd2dad605f8a0e0c38320f0caa2caf6216a8eb1f96a2d8b7c3e99");
+        "2f30cb815fa201393a12039657905c1568028fac6de3c3e0f164fccc3f57c460");
     apply_pinned_patch(&checkout,
         "Sources/FluidAudio/Shared/Download/HFTreeLister.swift",
         &manifest.join("patches/tree-lister-revision.patch"),

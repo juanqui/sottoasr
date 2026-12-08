@@ -1,10 +1,10 @@
 # Sotto FluidAudio bridge
 
-- **Version:** 1.4
-- **Date:** 2026-11-19
+- **Version:** 1.5
+- **Date:** 2026-12-07
 - **Status:** Implemented
 
-This is the small, ASR-only interface Sotto needs, based on the synchronous C ABI pattern from [FluidInference/fluidaudio-rs](https://github.com/FluidInference/fluidaudio-rs), upstream commit `569c7cff7eac1b65e10f83a596afb50a4cdf4031` (Cargo declares MIT). It replaces the old general-purpose wrapper so Sotto can use exact **FluidAudio 0.18.3**, the first pinned version that has the Parakeet Ultra model (`AsrModelVersion.ultra`, added in 0.17.3).
+This is the small, ASR-only interface Sotto needs, based on the synchronous C ABI pattern from [FluidInference/fluidaudio-rs](https://github.com/FluidInference/fluidaudio-rs), upstream commit `569c7cff7eac1b65e10f83a596afb50a4cdf4031` (Cargo declares MIT). It pins **FluidAudio commit `5ce731476a5e815c42635ea79e58bf37642fcb5c`** (PR #1234), adding native CoreML/ANE support for **Cohere Transcribe 2.0 Nano** alongside fallback support for **Parakeet Ultra** and **Parakeet TDT v3**.
 
 The Swift SDK is an Apache-2.0 dependency fetched by SwiftPM. `Package.resolved` pins its commit (`c8b41f98eae668794dd0083bbe028fe7e6585051`). Two checksum-guarded patches change it: they pin model downloads to fixed commits (below). `build.rs` applies each patch only to the exact upstream file it was written for and checks the result's checksum, so the build stops if either side changes. NemoTextProcessing remains checksum-pinned upstream. No model weights are vendored.
 
@@ -16,9 +16,10 @@ The SDK builds model URLs in two places: `ModelRegistry.resolveModel` (`resolve/
 
 | Model | Repository | Commit |
 | --- | --- | --- |
-| Speech (Parakeet Ultra) | `FluidInference/parakeet-ultra-coreml` | `95eaa59a39d4394f047a4dc5cce480388a60d1b6` |
+| Speech (Cohere Transcribe 2.0 Nano, q8) | `FluidInference/cohere-transcribe-2.0-nano-coreml` | `e662d2c9cf781c4a6303f023d99999e8acfcbe87` |
 | Vocabulary (CTC 110M) | `FluidInference/parakeet-ctc-110m-coreml` | `accdafd8cf8a2ff1cabe3c11e54416b405d409aa` |
-| Previous speech (TDT v3, INT8), never downloaded | `FluidInference/parakeet-tdt-0.6b-v3-coreml` | `7dd20fe6b1797d35f5e3307e8b1732d9a178edfe` |
+| Previous speech (Parakeet Ultra), never downloaded | `FluidInference/parakeet-ultra-coreml` | `95eaa59a39d4394f047a4dc5cce480388a60d1b6` |
+| Legacy speech (TDT v3, INT8), never downloaded | `FluidInference/parakeet-tdt-0.6b-v3-coreml` | `7dd20fe6b1797d35f5e3307e8b1732d9a178edfe` |
 
 The Ultra commit is the repository's head since 2026-09-24 and holds the files the [model comparison](../../../docs/research/2026-11-19-parakeet-ultra.md) measured. The other two are the commits whose files match the caches the app was qualified with (checked 2026-11-19 against the tree API's Git LFS SHA-256 and Git blob IDs).
 

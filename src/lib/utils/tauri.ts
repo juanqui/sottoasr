@@ -64,6 +64,26 @@ export interface DictionaryEntry {
 
 export type SpeechEngine = 'local' | 'aws_transcribe';
 
+export type AsrTranscriptMode = 'verbatim' | 'clean';
+
+export const LOCAL_ASR_LANGUAGES: ReadonlyArray<{ code: string; label: string }> = [
+	{ code: 'auto', label: 'Auto-detect' },
+	{ code: 'en', label: 'English' },
+	{ code: 'es', label: 'Spanish' },
+	{ code: 'fr', label: 'French' },
+	{ code: 'de', label: 'German' },
+	{ code: 'it', label: 'Italian' },
+	{ code: 'pt', label: 'Portuguese' },
+	{ code: 'nl', label: 'Dutch' },
+	{ code: 'pl', label: 'Polish' },
+	{ code: 'el', label: 'Greek' },
+	{ code: 'ar', label: 'Arabic' },
+	{ code: 'ja', label: 'Japanese' },
+	{ code: 'zh', label: 'Chinese' },
+	{ code: 'vi', label: 'Vietnamese' },
+	{ code: 'ko', label: 'Korean' },
+];
+
 /** Options of the AWS Transcribe engine. The backend omits the optional keys that have no value. */
 export interface AwsTranscribeSettings {
 	/** Profile name in ~/.aws/config or ~/.aws/credentials. */
@@ -116,6 +136,8 @@ export interface Settings {
 	/** Days to keep retained recordings; 0 keeps them until the user deletes them. */
 	audio_retention_days: number;
 	speech_engine: SpeechEngine;
+	local_language: string;
+	local_transcript_mode: AsrTranscriptMode;
 	aws_transcribe: AwsTranscribeSettings;
 	cleanup_engine: CleanupEngine;
 	aws_bedrock: AwsBedrockSettings;

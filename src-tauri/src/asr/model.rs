@@ -24,11 +24,14 @@ static MISMATCHES: std::sync::Mutex<Mismatches> =
 #[cfg(feature = "asr-fluidaudio")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpeechModel {
-    /// The model this build downloads: Parakeet Ultra.
+    /// The model this build downloads: Cohere Transcribe 2.0 Nano (CoreML q8).
     Current,
-    /// The model earlier releases downloaded: Parakeet TDT v3. It is never
-    /// downloaded again, and it is deleted only when the user asks.
+    /// The previous default (v0.12–v0.14): Parakeet Ultra. Never downloaded
+    /// again; deleted only when the user asks.
     Previous,
+    /// The earlier default (pre-v0.12): Parakeet TDT v3. Never downloaded
+    /// again; deleted only when the user asks.
+    Legacy,
 }
 
 #[cfg(feature = "asr-fluidaudio")]
@@ -37,6 +40,7 @@ impl SpeechModel {
         match self {
             Self::Current => integrity::speech(),
             Self::Previous => integrity::previous_speech(),
+            Self::Legacy => integrity::legacy_speech(),
         }
     }
 
@@ -49,9 +53,14 @@ impl SpeechModel {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Current => "Parakeet Ultra",
-            Self::Previous => "Parakeet TDT v3",
+            Self::Current => "Cohere Transcribe 2.0 Nano",
+            Self::Previous => "Parakeet Ultra",
+            Self::Legacy => "Parakeet TDT v3",
         }
+    }
+
+    fn supports_vocabulary(self) -> bool {
+        !matches!(self, Self::Current)
     }
 }
 
@@ -114,6 +123,16 @@ pub(crate) fn selected_speech_model() -> Option<(PathBuf, &'static str)> {
     Some((model.directory()?, model.name()))
 }
 
+/// Whether the currently selected local speech model supports Parakeet's
+/// CTC 110M audio-assisted vocabulary model.
+pub fn selected_model_supports_vocabulary() -> bool {
+    #[cfg(feature = "asr-fluidaudio")]
+    { selection().model.supports_vocabulary() }
+
+    #[cfg(not(feature = "asr-fluidaudio"))]
+    { false }
+}
+
 #[cfg(feature = "asr-fluidaudio")]
 pub(crate) fn vocabulary_model_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join("FluidAudio/Models").join(&integrity::vocabulary().directory))
@@ -124,12 +143,47 @@ pub(crate) fn vocabulary_model_dir() -> Option<PathBuf> {
 #[cfg(feature = "asr-fluidaudio")]
 const OLDER_PREVIOUS_DIRECTORY: &str = "parakeet-tdt-0.6b-v3-coreml";
 
-/// The folders that hold the previous speech model: the SDK's cache, which
-/// is the fallback, and the cache of earlier app versions.
+/// All unused previous Parakeet model folders that can be removed once Cohere
+/// Transcribe 2.0 Nano is active and verified: Parakeet Ultra, Parakeet TDT v3,
+/// the legacy `-coreml` folder, and Parakeet's CTC vocabulary model.
 #[cfg(feature = "asr-fluidaudio")]
-fn previous_model_directories() -> Option<[PathBuf; 2]> {
+fn previous_model_directories() -> Option<[PathBuf; 4]> {
     let models = dirs::data_dir()?.join("FluidAudio/Models");
-    Some([models.join(&integrity::previous_speech().directory), models.join(OLDER_PREVIOUS_DIRECTORY)])
+    Some([
+        models.join(&integrity::previous_speech().directory),
+        models.join(&integrity::legacy_speech().directory),
+        models.join(OLDER_PREVIOUS_DIRECTORY),
+        models.join(&integrity::vocabulary().directory),
+    ])
+}
+
+#[cfg(feature = "asr-fluidaudio")]
+fn describe_previous_models(directories: &[PathBuf; 4]) -> Option<crate::models::PreviousModel> {
+    let labels = [
+        ("Parakeet Ultra", on_disk(&directories[0])),
+        ("Parakeet TDT v3", on_disk(&directories[1])),
+        ("Parakeet TDT v3", on_disk(&directories[2])),
+        ("Parakeet vocabulary model", on_disk(&directories[3])),
+    ];
+    let mut total_bytes: u64 = 0;
+    let mut present_names: Vec<&str> = Vec::new();
+    for (label, found) in labels {
+        if let Some((_, bytes)) = found {
+            total_bytes += bytes;
+            if !present_names.contains(&label) {
+                present_names.push(label);
+            }
+        }
+    }
+    if present_names.is_empty() {
+        return None;
+    }
+    let name = if present_names.len() == 1 {
+        present_names[0].to_string()
+    } else {
+        present_names.join(" & ")
+    };
+    Some(crate::models::PreviousModel { name, size_bytes: total_bytes })
 }
 
 /// What is at `path`: whether it is a real folder, and the bytes of its
@@ -155,14 +209,13 @@ fn on_disk(path: &std::path::Path) -> Option<(bool, u64)> {
 }
 
 /// Bytes in the folders that exist, or `None` when none does.
-#[cfg(feature = "asr-fluidaudio")]
+#[cfg(all(test, feature = "asr-fluidaudio"))]
 fn bytes_in(directories: &[PathBuf]) -> Option<u64> {
     directories.iter().filter_map(|directory| on_disk(directory)).map(|(_, bytes)| bytes).reduce(|total, bytes| total + bytes)
 }
 
-/// What Settings offers to delete: the previous speech model, when it is
-/// still on disk although the current one is selected and its files match
-/// the manifest. The caller adds that the engine has a model loaded.
+/// What Settings offers to delete: any unused previous Parakeet models still
+/// on disk although Cohere Transcribe 2.0 Nano is active and verified.
 #[cfg(feature = "asr-fluidaudio")]
 fn previous_model_leftover() -> Option<crate::models::PreviousModel> {
     if selection().model != SpeechModel::Current
@@ -170,15 +223,12 @@ fn previous_model_leftover() -> Option<crate::models::PreviousModel> {
     {
         return None;
     }
-    Some(crate::models::PreviousModel {
-        name: SpeechModel::Previous.name().into(),
-        size_bytes: bytes_in(&previous_model_directories()?)?,
-    })
+    describe_previous_models(&previous_model_directories()?)
 }
 
-/// User-confirmed deletion of the previous speech model's folders. Returns
+/// User-confirmed deletion of the previous speech model folders. Returns
 /// the bytes freed. The caller holds the preparation claim, so nothing
-/// selects the previous model meanwhile.
+/// selects a previous model meanwhile.
 pub fn delete_previous_speech_model() -> Result<u64, String> {
     #[cfg(feature = "asr-fluidaudio")]
     {
@@ -187,9 +237,11 @@ pub fn delete_previous_speech_model() -> Result<u64, String> {
         // Copied out: status reads and the engine must not wait for this lock
         // while files are hashed and deleted.
         let selected = selection().model;
+        let _vocab_guard = VOCABULARY_FILES.write().unwrap_or_else(|error| error.into_inner());
         let freed = delete_previous(selected, (integrity::speech(), &current), &previous,
             &fluidaudio_rs::sha256_file)?;
-        log::info!("Deleted the previous speech model: {freed} bytes freed");
+        set_vocabulary_mismatch(false);
+        log::info!("Deleted previous speech models: {freed} bytes freed");
         Ok(freed)
     }
 
@@ -242,15 +294,17 @@ struct Choice {
 #[cfg(feature = "asr-fluidaudio")]
 fn choose(
     current: (&integrity::Manifest, &std::path::Path),
-    previous: (&integrity::Manifest, &std::path::Path),
+    fallbacks: &[(SpeechModel, &integrity::Manifest, &std::path::Path)],
     download: impl FnOnce() -> Result<(), String>,
     hash: &integrity::Hasher<'_>,
 ) -> Result<Choice, String> {
     if let Some(mismatch) = loadable(current, hash) {
         return Ok(Choice { model: SpeechModel::Current, upgrade_pending: false, mismatch });
     }
-    if let Some(mismatch) = loadable(previous, hash) {
-        return Ok(Choice { model: SpeechModel::Previous, upgrade_pending: true, mismatch });
+    for (model, manifest, directory) in fallbacks {
+        if let Some(mismatch) = loadable((manifest, directory), hash) {
+            return Ok(Choice { model: *model, upgrade_pending: true, mismatch });
+        }
     }
     let report = current.0.prepare(current.1, download, hash)?;
     require_loadable(&report)?;
@@ -303,9 +357,14 @@ pub fn prepare_speech_model() -> Result<(), String> {
     {
         let current = SpeechModel::Current.directory().ok_or(NO_DATA_DIRECTORY)?;
         let previous = SpeechModel::Previous.directory().ok_or(NO_DATA_DIRECTORY)?;
+        let legacy = SpeechModel::Legacy.directory().ok_or(NO_DATA_DIRECTORY)?;
+        let fallbacks = [
+            (SpeechModel::Previous, integrity::previous_speech(), previous.as_path()),
+            (SpeechModel::Legacy, integrity::legacy_speech(), legacy.as_path()),
+        ];
         select(choose(
             (integrity::speech(), &current),
-            (integrity::previous_speech(), &previous),
+            &fallbacks,
             || download_speech_model(&current),
             &fluidaudio_rs::sha256_file,
         )?);
@@ -359,13 +418,20 @@ pub fn use_current_speech_model() {
 pub fn fall_back_to_previous_speech_model(error: &str) -> bool {
     #[cfg(feature = "asr-fluidaudio")]
     {
-        let Some(directory) = SpeechModel::Previous.directory() else { return false };
+        let Some(previous) = SpeechModel::Previous.directory() else { return false };
+        let Some(legacy) = SpeechModel::Legacy.directory() else { return false };
+        let fallbacks = [
+            (SpeechModel::Previous, integrity::previous_speech(), previous.as_path()),
+            (SpeechModel::Legacy, integrity::legacy_speech(), legacy.as_path()),
+        ];
         let mut selection = selection();
-        let Some(mismatch) = fall_back(&mut selection, (integrity::previous_speech(), &directory),
-            &fluidaudio_rs::sha256_file, error) else { return false };
+        let Some(mismatch) = fall_back(&mut selection, &fallbacks, &fluidaudio_rs::sha256_file, error) else {
+            return false;
+        };
+        let fallback_name = selection.model.name();
         drop(selection);
-        log::warn!("{} could not be loaded ({error}); using {}",
-            SpeechModel::Current.name(), SpeechModel::Previous.name());
+        log::warn!("{} could not be loaded ({error}); using {fallback_name}",
+            SpeechModel::Current.name());
         set_speech_mismatch(mismatch);
         true
     }
@@ -377,37 +443,41 @@ pub fn fall_back_to_previous_speech_model(error: &str) -> bool {
     }
 }
 
-/// `Some` when the selection moved to the previous model, with whether that
+/// `Some` when the selection moved to a fallback model, with whether that
 /// model's files differ from the manifest.
 #[cfg(feature = "asr-fluidaudio")]
 fn fall_back(
     selection: &mut Selection,
-    previous: (&integrity::Manifest, &std::path::Path),
+    fallbacks: &[(SpeechModel, &integrity::Manifest, &std::path::Path)],
     hash: &integrity::Hasher<'_>,
     error: &str,
 ) -> Option<bool> {
     if selection.model != SpeechModel::Current {
         return None;
     }
-    let mismatch = loadable(previous, hash)?;
-    *selection = Selection {
-        model: SpeechModel::Previous,
-        upgrade_pending: false,
-        load_failure: Some(error.to_owned()),
-        upgraded_mismatch: false,
-    };
-    Some(mismatch)
+    for (model, manifest, directory) in fallbacks {
+        if let Some(mismatch) = loadable((manifest, directory), hash) {
+            *selection = Selection {
+                model: *model,
+                upgrade_pending: false,
+                load_failure: Some(error.to_owned()),
+                upgraded_mismatch: false,
+            };
+            return Some(mismatch);
+        }
+    }
+    None
 }
 
 /// What Settings says about the speech model beyond its name. `upgrading` is
-/// true while the current model downloads behind the previous one.
+/// true while the current model downloads behind a previous one.
 pub fn speech_notice(upgrading: bool) -> Option<String> {
     #[cfg(feature = "asr-fluidaudio")]
     {
         let selection = selection();
-        let (current, previous) = (SpeechModel::Current.name(), SpeechModel::Previous.name());
+        let (current, active) = (SpeechModel::Current.name(), selection.model.name());
         if let Some(error) = &selection.load_failure {
-            return Some(format!("{current} could not be loaded, so SottoASR is using {previous}. ({error})"));
+            return Some(format!("{current} could not be loaded, so SottoASR is using {active}. ({error})"));
         }
         if !selection.upgrade_pending {
             return None;
@@ -416,7 +486,7 @@ pub fn speech_notice(upgrading: bool) -> Option<String> {
         Some(if upgrading {
             format!("{current} is downloading in the background ({megabytes} MB). SottoASR switches to it automatically.")
         } else {
-            format!("{current} ({megabytes} MB) is not in use yet. SottoASR switches to it at its next start and uses {previous} until then.")
+            format!("{current} ({megabytes} MB) is not in use yet. SottoASR switches to it at its next start and uses {active} until then.")
         })
     }
 
@@ -514,8 +584,17 @@ fn integrity_warning() -> Option<String> {
 }
 
 #[cfg(feature = "asr-fluidaudio")]
-fn fluidaudio_artifacts_available(directory: &std::path::Path) -> bool {
-    // Match AsrModels.modelsExist for both speech models: they share these names.
+fn cohere_artifacts_available(directory: &std::path::Path) -> bool {
+    ["cohere_encoder.mlmodelc", "cohere_decoder_cache_external_v3.mlmodelc"]
+        .iter()
+        .all(|name| directory.join(name).is_dir())
+        && directory.join("vocab.json").metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+#[cfg(feature = "asr-fluidaudio")]
+fn parakeet_artifacts_available(directory: &std::path::Path) -> bool {
+    // Match AsrModels.modelsExist for both Parakeet models: they share these names.
     // Actual CoreML loading remains the authority for model validity.
     ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"]
         .iter()
@@ -540,14 +619,17 @@ pub fn backend_name() -> &'static str {
 /// the selected one, or before a preparation chose, whichever is present.
 #[cfg(feature = "asr-fluidaudio")]
 fn shown_speech_model(selected: SpeechModel, available: impl Fn(SpeechModel) -> bool) -> (SpeechModel, bool) {
-    [selected, SpeechModel::Current, SpeechModel::Previous].into_iter()
+    [selected, SpeechModel::Current, SpeechModel::Previous, SpeechModel::Legacy].into_iter()
         .find(|model| available(*model))
         .map_or((selected, false), |model| (model, true))
 }
 
 #[cfg(feature = "asr-fluidaudio")]
 fn speech_model_on_disk(model: SpeechModel) -> bool {
-    model.directory().is_some_and(|directory| fluidaudio_artifacts_available(&directory))
+    model.directory().is_some_and(|directory| match model {
+        SpeechModel::Current => cohere_artifacts_available(&directory),
+        SpeechModel::Previous | SpeechModel::Legacy => parakeet_artifacts_available(&directory),
+    })
 }
 
 /// Check if models are available for the current backend. For FluidAudio
@@ -615,25 +697,37 @@ pub fn get_model_status() -> ModelStatus {
 mod tests {
     use super::*;
 
-    fn populate(directory: &std::path::Path) {
+    fn populate_parakeet(directory: &std::path::Path) {
         for name in ["Preprocessor.mlmodelc", "Encoder.mlmodelc", "Decoder.mlmodelc", "JointDecisionv3.mlmodelc"] {
             std::fs::create_dir_all(directory.join(name)).unwrap();
         }
         std::fs::write(directory.join("parakeet_vocab.json"), b"{\"0\":\"test\"}").unwrap();
     }
 
+    fn populate_cohere(directory: &std::path::Path) {
+        for name in ["cohere_encoder.mlmodelc", "cohere_decoder_cache_external_v3.mlmodelc"] {
+            std::fs::create_dir_all(directory.join(name)).unwrap();
+        }
+        std::fs::write(directory.join("vocab.json"), b"{\"0\":\"<unk>\"}").unwrap();
+    }
+
     #[test]
     fn readiness_uses_the_sdk_folders_and_preserves_legacy_artifacts() {
         let temporary = tempfile::tempdir().unwrap();
         let legacy = temporary.path().join("parakeet-tdt-0.6b-v3-coreml");
-        let current = temporary.path().join("parakeet-ultra");
-        populate(&legacy);
-        assert!(!fluidaudio_artifacts_available(&current));
-        populate(&current);
-        assert!(fluidaudio_artifacts_available(&current));
-        assert!(fluidaudio_artifacts_available(&legacy));
-        assert_eq!(SpeechModel::Current.directory().unwrap().file_name().unwrap(), "parakeet-ultra");
-        assert_eq!(SpeechModel::Previous.directory().unwrap().file_name().unwrap(), "parakeet-tdt-0.6b-v3");
+        let previous = temporary.path().join("parakeet-ultra");
+        let current = temporary.path().join("cohere-transcribe-2.0-nano/q8");
+        populate_parakeet(&legacy);
+        assert!(!cohere_artifacts_available(&current));
+        assert!(!parakeet_artifacts_available(&previous));
+        populate_parakeet(&previous);
+        populate_cohere(&current);
+        assert!(cohere_artifacts_available(&current));
+        assert!(parakeet_artifacts_available(&previous));
+        assert!(parakeet_artifacts_available(&legacy));
+        assert!(SpeechModel::Current.directory().unwrap().ends_with("cohere-transcribe-2.0-nano/q8"));
+        assert_eq!(SpeechModel::Previous.directory().unwrap().file_name().unwrap(), "parakeet-ultra");
+        assert_eq!(SpeechModel::Legacy.directory().unwrap().file_name().unwrap(), "parakeet-tdt-0.6b-v3");
     }
 
     const GOOD: &str = "good";
@@ -664,17 +758,33 @@ mod tests {
     }
 
     #[test]
-    fn an_update_keeps_the_previous_model_and_downloads_nothing() {
+    fn an_update_keeps_the_previous_or_legacy_model_and_downloads_nothing() {
         let root = tempfile::tempdir().unwrap();
-        let (current, previous) = (root.path().join("current"), root.path().join("previous"));
-        put(&previous, GOOD);
-        let choice = choose((&manifest("current"), &current), (&manifest("previous"), &previous), never, &text).unwrap();
-        assert_eq!(choice, Choice { model: SpeechModel::Previous, upgrade_pending: true, mismatch: false });
+        let (current, previous, legacy) = (
+            root.path().join("current"),
+            root.path().join("previous"),
+            root.path().join("legacy"),
+        );
+        let (m_cur, m_prev, m_leg) = (manifest("current"), manifest("previous"), manifest("legacy"));
+        let fallbacks = [
+            (SpeechModel::Previous, &m_prev, previous.as_path()),
+            (SpeechModel::Legacy, &m_leg, legacy.as_path()),
+        ];
+
+        // Legacy-only user keeps serving Legacy while Current upgrades in background
+        put(&legacy, GOOD);
+        let choice = choose((&m_cur, &current), &fallbacks, never, &text).unwrap();
+        assert_eq!(choice, Choice { model: SpeechModel::Legacy, upgrade_pending: true, mismatch: false });
         assert!(!current.exists(), "choosing must not create the current model's folder");
 
-        // Once the current model is on disk it wins, and nothing is pending.
+        // Previous (Parakeet Ultra) wins over Legacy
+        put(&previous, GOOD);
+        let choice = choose((&m_cur, &current), &fallbacks, never, &text).unwrap();
+        assert_eq!(choice, Choice { model: SpeechModel::Previous, upgrade_pending: true, mismatch: false });
+
+        // Once the current model (Cohere 2.0 Nano) is on disk it wins, and nothing is pending.
         put(&current, GOOD);
-        let choice = choose((&manifest("current"), &current), (&manifest("previous"), &previous), never, &text).unwrap();
+        let choice = choose((&m_cur, &current), &fallbacks, never, &text).unwrap();
         assert_eq!(choice, Choice { model: SpeechModel::Current, upgrade_pending: false, mismatch: false });
     }
 
@@ -682,12 +792,14 @@ mod tests {
     fn a_new_installation_downloads_the_current_model() {
         let root = tempfile::tempdir().unwrap();
         let (current, previous) = (root.path().join("current"), root.path().join("previous"));
-        let choice = choose((&manifest("current"), &current), (&manifest("previous"), &previous),
+        let (m_cur, m_prev) = (manifest("current"), manifest("previous"));
+        let fallbacks = [(SpeechModel::Previous, &m_prev, previous.as_path())];
+        let choice = choose((&m_cur, &current), &fallbacks,
             || { put(&current, GOOD); Ok(()) }, &text).unwrap();
         assert_eq!(choice, Choice { model: SpeechModel::Current, upgrade_pending: false, mismatch: false });
 
         let offline = root.path().join("offline");
-        let error = choose((&manifest("current"), &offline), (&manifest("previous"), &previous),
+        let error = choose((&m_cur, &offline), &fallbacks,
             || Err("No connection.".into()), &text).unwrap_err();
         assert_eq!(error, "No connection.");
     }
@@ -696,11 +808,13 @@ mod tests {
     fn a_rejected_download_of_the_current_model_leaves_the_previous_one_serving() {
         let root = tempfile::tempdir().unwrap();
         let (current, previous) = (root.path().join("current"), root.path().join("previous"));
+        let (m_cur, m_prev) = (manifest("current"), manifest("previous"));
+        let fallbacks = [(SpeechModel::Previous, &m_prev, previous.as_path())];
         put(&previous, GOOD);
         // A download that wrote a wrong file: fresh, so it must never load.
-        let report = manifest("current").prepare(&current, || { put(&current, "evil"); Ok(()) }, &text).unwrap();
+        let report = m_cur.prepare(&current, || { put(&current, "evil"); Ok(()) }, &text).unwrap();
         assert!(report.blocks_loading());
-        let choice = choose((&manifest("current"), &current), (&manifest("previous"), &previous), never, &text).unwrap();
+        let choice = choose((&m_cur, &current), &fallbacks, never, &text).unwrap();
         assert_eq!(choice, Choice { model: SpeechModel::Previous, upgrade_pending: true, mismatch: false });
     }
 
@@ -708,26 +822,40 @@ mod tests {
     fn a_failed_load_falls_back_only_from_the_current_model_to_a_loadable_previous_one() {
         let root = tempfile::tempdir().unwrap();
         let previous = root.path().join("previous");
+        let legacy = root.path().join("legacy");
+        let (m_prev, m_leg) = (manifest("previous"), manifest("legacy"));
+        let fallbacks = [
+            (SpeechModel::Previous, &m_prev, previous.as_path()),
+            (SpeechModel::Legacy, &m_leg, legacy.as_path()),
+        ];
         let selected = |model| Selection { model, upgrade_pending: false, load_failure: None, upgraded_mismatch: false };
 
         let mut selection = selected(SpeechModel::Current);
-        assert_eq!(fall_back(&mut selection, (&manifest("previous"), &previous), &text, "CoreML error"), None);
-        assert_eq!(selection, selected(SpeechModel::Current), "no previous model on disk");
+        assert_eq!(fall_back(&mut selection, &fallbacks, &text, "CoreML error"), None);
+        assert_eq!(selection, selected(SpeechModel::Current), "no fallback model on disk");
 
-        put(&previous, GOOD);
-        assert_eq!(fall_back(&mut selection, (&manifest("previous"), &previous), &text, "CoreML error"), Some(false));
-        assert_eq!(selection.model, SpeechModel::Previous);
-        assert!(!selection.upgrade_pending, "the current model is on disk; downloading again would not help");
+        put(&legacy, GOOD);
+        assert_eq!(fall_back(&mut selection, &fallbacks, &text, "CoreML error"), Some(false));
+        assert_eq!(selection.model, SpeechModel::Legacy);
+        assert!(!selection.upgrade_pending);
         assert_eq!(selection.load_failure.as_deref(), Some("CoreML error"));
 
-        assert_eq!(fall_back(&mut selection, (&manifest("previous"), &previous), &text, "again"), None,
-            "the previous model has no fallback");
+        assert_eq!(fall_back(&mut selection, &fallbacks, &text, "again"), None,
+            "fallback models have no further fallback");
+
+        // When Previous is also present, it takes precedence over Legacy
+        let mut selection = selected(SpeechModel::Current);
+        put(&previous, GOOD);
+        assert_eq!(fall_back(&mut selection, &fallbacks, &text, "CoreML error"), Some(false));
+        assert_eq!(selection.model, SpeechModel::Previous);
     }
 
     #[test]
     fn an_installation_with_only_the_previous_model_counts_as_downloaded() {
         let only_previous = |model| model == SpeechModel::Previous;
+        let only_legacy = |model| model == SpeechModel::Legacy;
         assert_eq!(shown_speech_model(SpeechModel::Current, only_previous), (SpeechModel::Previous, true));
+        assert_eq!(shown_speech_model(SpeechModel::Current, only_legacy), (SpeechModel::Legacy, true));
         assert_eq!(shown_speech_model(SpeechModel::Current, |_| true), (SpeechModel::Current, true));
         assert_eq!(shown_speech_model(SpeechModel::Previous, |_| true), (SpeechModel::Previous, true));
         assert_eq!(shown_speech_model(SpeechModel::Current, |_| false), (SpeechModel::Current, false));
@@ -736,24 +864,32 @@ mod tests {
     #[test]
     fn partial_cache_is_not_reported_as_downloaded() {
         let temporary = tempfile::tempdir().unwrap();
-        assert!(!fluidaudio_artifacts_available(temporary.path()));
-        populate(temporary.path());
+        assert!(!parakeet_artifacts_available(temporary.path()));
+        populate_parakeet(temporary.path());
         std::fs::write(temporary.path().join("parakeet_vocab.json"), b"").unwrap();
-        assert!(!fluidaudio_artifacts_available(temporary.path()));
+        assert!(!parakeet_artifacts_available(temporary.path()));
         std::fs::write(temporary.path().join("parakeet_vocab.json"), b"{}").unwrap();
         std::fs::remove_dir(temporary.path().join("JointDecisionv3.mlmodelc")).unwrap();
-        assert!(!fluidaudio_artifacts_available(temporary.path()));
+        assert!(!parakeet_artifacts_available(temporary.path()));
+
+        let cohere = tempfile::tempdir().unwrap();
+        assert!(!cohere_artifacts_available(cohere.path()));
+        populate_cohere(cohere.path());
+        assert!(cohere_artifacts_available(cohere.path()));
+        std::fs::write(cohere.path().join("vocab.json"), b"").unwrap();
+        assert!(!cohere_artifacts_available(cohere.path()));
     }
 
     #[test]
     fn only_the_previous_models_folders_are_named_for_deletion() {
         let previous = previous_model_directories().unwrap();
         let names: Vec<_> = previous.iter().map(|directory| directory.file_name().unwrap().to_str().unwrap()).collect();
-        assert_eq!(names, ["parakeet-tdt-0.6b-v3", "parakeet-tdt-0.6b-v3-coreml"]);
-        let kept = [SpeechModel::Current.directory().unwrap(), vocabulary_model_dir().unwrap()];
+        assert_eq!(names, ["parakeet-ultra", "parakeet-tdt-0.6b-v3", "parakeet-tdt-0.6b-v3-coreml", "parakeet-ctc-110m-coreml"]);
+        let current = SpeechModel::Current.directory().unwrap();
+        let models_root = current.parent().unwrap().parent().unwrap();
         for directory in &previous {
-            assert!(!kept.contains(directory));
-            assert_eq!(directory.parent(), kept[0].parent());
+            assert_ne!(*directory, current);
+            assert_eq!(directory.parent(), Some(models_root));
         }
     }
 

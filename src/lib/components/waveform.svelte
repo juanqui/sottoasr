@@ -47,25 +47,29 @@
 
   function render() {
     frame = null;
-    if (!active || !mounted) return;
+    if (!active || !mounted || width <= 0 || height <= 0) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
-      canvas.width = Math.floor(width * dpr);
-      canvas.height = Math.floor(height * dpr);
+    const pixelWidth = Math.max(1, Math.floor(width * dpr));
+    const pixelHeight = Math.max(1, Math.floor(height * dpr));
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     ctx.clearRect(0, 0, width, height);
-    const gap = 2;
-    const barWidth = Math.max(2, (width - (BAR_COUNT - 1) * gap) / BAR_COUNT);
+    const gap = Math.min(2, width / (BAR_COUNT * 2));
+    const rawBarWidth = (width - (BAR_COUNT - 1) * gap) / BAR_COUNT;
+    const barWidth = Math.max(1, rawBarWidth);
+    const stride = BAR_COUNT > 1 ? (width - barWidth) / (BAR_COUNT - 1) : 0;
     for (let i = 0; i < BAR_COUNT; i++) {
       const index = (writeIndex - BAR_COUNT + i + BUFFER_SIZE) % BUFFER_SIZE;
       const scaled = Math.sqrt(Math.min(1, ringBuffer[index] / rollingMax));
       const barHeight = Math.max(3, scaled * (height - 2));
       ctx.fillStyle = `rgba(255, 255, 255, ${0.3 + scaled * 0.7})`;
       ctx.beginPath();
-      ctx.roundRect(Math.round(i * (barWidth + gap)), Math.round((height - barHeight) / 2), Math.round(barWidth), Math.round(barHeight), Math.min(barWidth / 2, 2));
+      ctx.roundRect(Math.round(i * stride), Math.round((height - barHeight) / 2), Math.round(barWidth), Math.round(barHeight), Math.min(barWidth / 2, 2));
       ctx.fill();
     }
   }
