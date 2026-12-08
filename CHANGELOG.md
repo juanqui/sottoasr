@@ -22,6 +22,7 @@ All notable changes to SottoASR are documented in this file.
 ### Infrastructure
 - Extended `scripts/check-model-manifest.py` and `model-manifest.json` with subpath support (`q8/`) and SHA-256 verification across all four pinned models (`speech`, `previous_speech`, `legacy_speech`, `vocabulary`).
 - Added Cohere Transcribe 2.0 Nano benchmark evaluation report in `docs/research/2026-12-07-cohere-transcribe-2-nano-evaluation.md`.
+- Updated `Cargo.lock` transitive dependencies (`cookie` 0.18.3, `serde_json` 1.0.157, `url` 2.5.9) to address RustSec advisories (`RUSTSEC-2026-0592`, `RUSTSEC-2026-0594`, `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`).
 
 ## [0.14.0] — 2026-11-20
 
