@@ -23,6 +23,10 @@ pub struct OverlaySnapshot {
     pub generation: u64,
     pub state: crate::models::AppStateEnum,
     pub started_at_ms: Option<u64>,
+    /// A stopped dictation waits for the speech model to load.
+    pub loading_model: bool,
+    /// The live caption goes below the pill: the window has no room above it.
+    pub caption_below: bool,
     pub error: Option<OverlayFailure>,
 }
 
@@ -35,7 +39,7 @@ pub struct OverlayFailure {
 impl Default for OverlaySnapshot {
     fn default() -> Self {
         Self { revision: 0, generation: 0, state: crate::models::AppStateEnum::Idle,
-            started_at_ms: None, error: None }
+            started_at_ms: None, loading_model: false, caption_below: false, error: None }
     }
 }
 
@@ -91,6 +95,33 @@ pub fn publish_state(app: &AppHandle, phase: crate::models::AppStateEnum) {
     drop(current);
     emit_snapshot(app, &snapshot);
     let _ = app.emit("state-changed", &phase);
+}
+
+/// Tells the overlay that the dictation in progress waits for the speech
+/// model, or that the wait ended.
+pub fn publish_model_loading(app: &AppHandle, loading: bool) {
+    let state = app.state::<crate::state::AppState>();
+    let snapshot = {
+        let mut snapshot = state.overlay_snapshot.lock().unwrap_or_else(|error| error.into_inner());
+        snapshot.loading_model = loading;
+        snapshot.revision += 1;
+        snapshot.clone()
+    };
+    emit_snapshot(app, &snapshot);
+}
+
+/// Tells the overlay on which side of the pill the live caption goes, when
+/// the panel was positioned for a new show.
+pub fn publish_caption_side(app: &AppHandle, below: bool) {
+    let state = app.state::<crate::state::AppState>();
+    let snapshot = {
+        let mut snapshot = state.overlay_snapshot.lock().unwrap_or_else(|error| error.into_inner());
+        if snapshot.caption_below == below { return; }
+        snapshot.caption_below = below;
+        snapshot.revision += 1;
+        snapshot.clone()
+    };
+    emit_snapshot(app, &snapshot);
 }
 
 pub fn publish_error(app: &AppHandle, event: &str, generation: u64, mut payload: serde_json::Value) -> bool {

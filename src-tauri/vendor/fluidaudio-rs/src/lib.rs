@@ -1,4 +1,5 @@
-//! Minimal, exclusively owned bridge to FluidAudio's batch Parakeet API.
+//! Minimal, exclusively owned bridge to FluidAudio's speech models: batch
+//! transcription of a file, and live transcription one window at a time.
 //! See ../README.md for the pinned SDK, model revisions and upstream provenance.
 
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -26,6 +27,33 @@ extern "C" {
         processing_time: *mut f64,
         error: *mut *mut c_char,
     ) -> i32;
+    fn sotto_asr_transcribe_samples(
+        handle: *mut c_void,
+        samples: *const f32,
+        count: isize,
+        language: *const c_char,
+        transcript_mode: *const c_char,
+        text: *mut *mut c_char,
+        error: *mut *mut c_char,
+    ) -> i32;
+    fn sotto_asr_live_begin(
+        handle: *mut c_void,
+        language: *const c_char,
+        transcript_mode: *const c_char,
+        plan: *mut *mut c_char,
+        error: *mut *mut c_char,
+    ) -> i32;
+    fn sotto_asr_live_decode(
+        handle: *mut c_void,
+        session: isize,
+        samples: *const f32,
+        count: isize,
+        offset: isize,
+        commit: bool,
+        text: *mut *mut c_char,
+        error: *mut *mut c_char,
+    ) -> i32;
+    fn sotto_asr_live_cut(samples: *const f32, count: isize, from: isize, to: isize) -> isize;
     fn sotto_vocabulary_download(directory: *const c_char, fetch_models: bool, error: *mut *mut c_char) -> i32;
     fn sotto_vocabulary_prepare(directory: *const c_char, error: *mut *mut c_char) -> *mut c_void;
     fn sotto_vocabulary_destroy(handle: *mut c_void);
@@ -194,18 +222,8 @@ impl FluidAudio {
             CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "Invalid audio path")?;
         let terms = CString::new(serde_json::to_string(terms).map_err(|error| error.to_string())?)
             .map_err(|_| "Invalid vocabulary")?;
-        let c_language = match language {
-            Some(lang) if !lang.trim().is_empty() => {
-                Some(CString::new(lang.trim()).map_err(|_| "Invalid language code")?)
-            }
-            _ => None,
-        };
-        let c_mode = match transcript_mode {
-            Some(mode) if !mode.trim().is_empty() => {
-                Some(CString::new(mode.trim()).map_err(|_| "Invalid transcript mode")?)
-            }
-            _ => None,
-        };
+        let c_language = optional_c_string(language, "Invalid language code")?;
+        let c_mode = optional_c_string(transcript_mode, "Invalid transcript mode")?;
         let mut text = std::ptr::null_mut();
         let mut candidates = std::ptr::null_mut();
         let mut error = std::ptr::null_mut();
@@ -241,6 +259,124 @@ impl FluidAudio {
                 0.0
             },
         })
+    }
+
+    /// The text of a whole recording as 16 kHz mono samples. The caller
+    /// resamples a file as it resamples the audio of a live transcription,
+    /// so both give the model the same samples.
+    pub fn transcribe_samples(
+        &mut self,
+        samples: &[f32],
+        language: Option<&str>,
+        transcript_mode: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.ready {
+            return Err("FluidAudio is not initialized".into());
+        }
+        let c_language = optional_c_string(language, "Invalid language code")?;
+        let c_mode = optional_c_string(transcript_mode, "Invalid transcript mode")?;
+        let mut text = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        // SAFETY: handle is exclusively borrowed, the samples and the C
+        // strings live through this synchronous call (Swift copies the
+        // samples), and both output pointers refer to writable storage. A
+        // slice never holds more than `isize::MAX` elements.
+        let status = unsafe {
+            sotto_asr_transcribe_samples(
+                self.handle.as_ptr(),
+                samples.as_ptr(),
+                samples.len() as isize,
+                c_language.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_mode.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                &mut text,
+                &mut error,
+            )
+        };
+        let text = take_string(text);
+        check_status(status, error)?;
+        Ok(text)
+    }
+
+    /// Starts the live transcription of one recording. Returns, as JSON, its
+    /// `session` number and how the loaded model cuts a recording into
+    /// windows: `kind` is `sliding` (`window`, `hop`) or `chunks` (`single`,
+    /// `max`, `search`, `separator`, `authoritative`), with lengths in
+    /// 16 kHz samples.
+    pub fn live_begin(&mut self, language: Option<&str>, transcript_mode: Option<&str>) -> Result<String, String> {
+        if !self.ready {
+            return Err("FluidAudio is not initialized".into());
+        }
+        let c_language = optional_c_string(language, "Invalid language code")?;
+        let c_mode = optional_c_string(transcript_mode, "Invalid transcript mode")?;
+        let mut plan = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        // SAFETY: handle is exclusively borrowed, C strings live through this
+        // synchronous call, and both output pointers refer to writable storage.
+        let status = unsafe {
+            sotto_asr_live_begin(
+                self.handle.as_ptr(),
+                c_language.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_mode.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                &mut plan,
+                &mut error,
+            )
+        };
+        let plan = take_string(plan);
+        check_status(status, error)?;
+        Ok(plan)
+    }
+
+    /// Decodes 16 kHz mono audio of the open window of live session
+    /// `session`. The audio starts `offset` samples after the start of the
+    /// window; only previews of a sliding plan start inside it. `commit`
+    /// keeps the window in the transcript.
+    ///
+    /// With a sliding plan the result is the text of the recording so far.
+    /// With a chunk plan it is the text of this audio.
+    pub fn live_decode(&mut self, session: u64, samples: &[f32], offset: usize, commit: bool) -> Result<String, String> {
+        if !self.ready {
+            return Err("FluidAudio is not initialized".into());
+        }
+        let mut text = std::ptr::null_mut();
+        let mut error = std::ptr::null_mut();
+        // SAFETY: handle is exclusively borrowed, the samples live through
+        // this synchronous call (Swift copies them), and both output pointers
+        // refer to writable storage. A slice never holds more than
+        // `isize::MAX` elements.
+        let status = unsafe {
+            sotto_asr_live_decode(
+                self.handle.as_ptr(),
+                session as isize,
+                samples.as_ptr(),
+                samples.len() as isize,
+                offset as isize,
+                commit,
+                &mut text,
+                &mut error,
+            )
+        };
+        let text = take_string(text);
+        check_status(status, error)?;
+        Ok(text)
+    }
+}
+
+/// The quietest point of `samples[from..to]`, where the model's batch path
+/// cuts a chunk. The bounds are clamped to the slice.
+pub fn live_cut(samples: &[f32], from: usize, to: usize) -> usize {
+    let to = to.min(samples.len());
+    let from = from.min(to);
+    // SAFETY: the samples live through this synchronous call, and the range
+    // lies inside them.
+    let cut = unsafe { sotto_asr_live_cut(samples.as_ptr(), samples.len() as isize, from as isize, to as isize) };
+    (cut.max(0) as usize).clamp(from, to)
+}
+
+/// A C string for an optional, trimmed argument; `None` when it is empty.
+fn optional_c_string(value: Option<&str>, invalid: &str) -> Result<Option<CString>, String> {
+    match value.map(str::trim) {
+        Some(value) if !value.is_empty() => CString::new(value).map(Some).map_err(|_| invalid.to_owned()),
+        _ => Ok(None),
     }
 }
 

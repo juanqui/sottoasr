@@ -33,6 +33,8 @@
   let testRequest = 0;
   let linkError = $state('');
   let cloud = $derived(settingsStore.current.speech_engine === 'aws_transcribe');
+  // With the live transcript, the audio goes to AWS during the recording.
+  let live = $derived(settingsStore.current.live_transcript);
   let aws = $derived(settingsStore.current.aws_transcribe);
   let profile = $derived(options?.profiles.find((item) => item.name === aws.profile));
   let profileRegion = $derived(profile?.region ?? null);
@@ -189,7 +191,7 @@
       {:else if testResult}
         <p class="setting-error" role="alert">{testResult.text}</p>
       {/if}
-      <p class="setting-hint">SottoASR sends the audio of each completed dictation to Amazon Transcribe, in this Region, with your AWS account. AWS bills your account for each second of audio. By default, AWS can keep this audio to improve its services. A cancelled recording is not sent.</p>
+      <p class="setting-hint">{live ? 'SottoASR sends the audio to Amazon Transcribe while you dictate' : 'SottoASR sends the audio of each completed dictation to Amazon Transcribe'}, in this Region, with your AWS account. AWS bills your account for each second of audio. By default, AWS can keep this audio to improve its services. {live ? 'If you cancel a recording, AWS already has the audio up to the moment you cancel.' : 'A cancelled recording is not sent.'}</p>
       <p class="setting-hint aws-links">
         <a href={DATA_USE_URL} onclick={(event) => openLink(event, DATA_USE_URL)}>How AWS uses your audio</a> ·
         <a href={PRICING_URL} onclick={(event) => openLink(event, PRICING_URL)}>Pricing</a>

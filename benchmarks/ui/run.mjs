@@ -117,7 +117,7 @@ try {
   await page.waitForTimeout(1000);
   const after = await metrics(page);
   const batches = await page.evaluate(async (layout) => {
-    if (layout === 'current') window.__emit('overlay-state', { revision: 1, generation: 1, state: 'Recording', started_at_ms: Date.now(), error: null });
+    if (layout === 'current') window.__emit('overlay-state', { revision: 1, generation: 1, state: 'Recording', started_at_ms: Date.now(), loading_model: false, caption_below: false, error: null });
     else window.__emit('state-changed', 'Recording');
     await Promise.resolve();
     const values = [];
@@ -127,7 +127,7 @@ try {
       await Promise.resolve();
       values.push({ samples: (batch + 1) * 300, ms: performance.now() - start });
     }
-    if (layout === 'current') window.__emit('overlay-state', { revision: 2, generation: 1, state: 'Idle', started_at_ms: null, error: null });
+    if (layout === 'current') window.__emit('overlay-state', { revision: 2, generation: 1, state: 'Idle', started_at_ms: null, loading_model: false, caption_below: false, error: null });
     else window.__emit('state-changed', 'Idle');
     return values;
   }, layout);

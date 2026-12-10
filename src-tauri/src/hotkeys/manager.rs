@@ -551,6 +551,10 @@ impl PipelineEvents for TauriEvents {
         cue::play(&self.app, Cue::Error);
     }
 
+    fn model_loading(&self, loading: bool) {
+        crate::commands::overlay::publish_model_loading(&self.app, loading);
+    }
+
     fn cleanup_status(&self, status: &LlmCleanupStatus) {
         let _ = self.app.emit("llm-cleanup-status", status);
     }
@@ -576,6 +580,29 @@ impl PipelineEvents for TauriEvents {
         let _ = self.app.emit("recovery-recordings-changed", ());
     }
 
+    fn spawn(&self, task: crate::pipeline::Background) {
+        tauri::async_runtime::spawn(task);
+    }
+
+    fn live_caption(&self, generation: u64) -> Box<dyn Fn(crate::asr::live::LiveUpdate) + Send + Sync> {
+        let app = self.app.clone();
+        Box::new(move |update| {
+            let state = app.state::<AppState>();
+            if !state.show_overlay.load(Ordering::SeqCst)
+                || state.recording_generation.load(Ordering::SeqCst) != generation
+            {
+                return;
+            }
+            let update = update.tail(LIVE_CAPTION_CHARS);
+            // Only the overlay listens. The words are never logged.
+            let _ = app.emit_to("overlay", "live-transcript", serde_json::json!({
+                "generation": generation,
+                "stable": update.stable,
+                "volatile": update.volatile,
+            }));
+        })
+    }
+
     fn finished(&self, generation: u64, outcome: Outcome) -> Linger<'_> {
         let show_overlay = self.app.state::<AppState>().show_overlay.load(Ordering::SeqCst);
         let linger = overlay_linger(&outcome, show_overlay);
@@ -591,9 +618,79 @@ impl PipelineEvents for TauriEvents {
     }
 }
 
-/// Logical dimensions of the overlay pill window.
+/// The newest characters of the live transcript that the caption receives.
+/// Its three lines hold about 150.
+const LIVE_CAPTION_CHARS: usize = 600;
+
+/// Logical dimensions of the overlay window. The pill and its banners use
+/// `PILL_REGION_HEIGHT`. With the Live transcript setting on, the window
+/// has `CAPTION_HEIGHT` more for the caption, on the side that
+/// `overlay_frame` chooses. The window takes the clicks in its whole
+/// frame, so it is not larger than the setting needs.
 const OVERLAY_WIDTH: f64 = 300.0;
-const OVERLAY_HEIGHT: f64 = 110.0;
+const PILL_REGION_HEIGHT: f64 = 110.0;
+const CAPTION_HEIGHT: f64 = 80.0;
+const OVERLAY_HEIGHT: f64 = PILL_REGION_HEIGHT + CAPTION_HEIGHT;
+
+/// The window frame (Cocoa coordinates, y up) that puts the pill region at
+/// `pill`: its origin, its height, and whether the caption is below the
+/// pill. The caption goes above the pill when the window then stays below
+/// `visible_top`; otherwise below it, when that stays above `visible_bottom`.
+fn overlay_frame(pill: (f64, f64), caption: bool, visible_bottom: f64, visible_top: f64) -> ((f64, f64), f64, bool) {
+    if !caption {
+        return (pill, PILL_REGION_HEIGHT, false);
+    }
+    let above_fits = pill.1 + OVERLAY_HEIGHT <= visible_top;
+    let below_fits = pill.1 - CAPTION_HEIGHT >= visible_bottom;
+    if above_fits || !below_fits {
+        (pill, OVERLAY_HEIGHT, false)
+    } else {
+        ((pill.0, pill.1 - CAPTION_HEIGHT), OVERLAY_HEIGHT, true)
+    }
+}
+
+/// The origin of the pill region of a window at `frame`: the inverse of
+/// `overlay_frame`. Saved positions are pill origins, so they keep
+/// their meaning on both caption sides.
+fn pill_origin(frame: (f64, f64), caption_below: bool) -> (f64, f64) {
+    (frame.0, if caption_below { frame.1 + CAPTION_HEIGHT } else { frame.1 })
+}
+
+#[cfg(test)]
+mod overlay_frame_tests {
+    use super::*;
+
+    #[test]
+    fn the_caption_goes_above_the_pill_unless_only_the_other_side_has_room() {
+        // A display whose visible area is y 50..950.
+        let (bottom, top) = (50.0, 950.0);
+        let full = OVERLAY_HEIGHT;
+        assert_eq!(overlay_frame((400.0, 58.0), true, bottom, top), ((400.0, 58.0), full, false), "default position");
+        assert!(!overlay_frame((400.0, top - OVERLAY_HEIGHT), true, bottom, top).2, "exactly fits above");
+        let near_top = (400.0, top - PILL_REGION_HEIGHT);
+        assert_eq!(overlay_frame(near_top, true, bottom, top), ((400.0, near_top.1 - CAPTION_HEIGHT), full, true));
+        // No room on either side: keep the window where the pill region is.
+        assert_eq!(overlay_frame((0.0, 60.0), true, 50.0, 200.0), ((0.0, 60.0), full, false));
+    }
+
+    #[test]
+    fn without_a_caption_the_window_is_the_pill_region() {
+        for pill in [(400.0, 58.0), (400.0, 840.0)] {
+            assert_eq!(overlay_frame(pill, false, 50.0, 950.0), (pill, PILL_REGION_HEIGHT, false));
+        }
+    }
+
+    #[test]
+    fn a_saved_position_is_the_pill_origin_on_both_caption_sides() {
+        let (bottom, top) = (0.0, 900.0);
+        for pill in [(10.0, 8.0), (10.0, 400.0), (10.0, 790.0)] {
+            for caption in [true, false] {
+                let (frame, _, below) = overlay_frame(pill, caption, bottom, top);
+                assert_eq!(pill_origin(frame, below), pill);
+            }
+        }
+    }
+}
 
 /// Sub-point tolerance for "did the user drag the overlay?" detection.
 /// Hide-time frame positions are compared against the value we set at
@@ -654,7 +751,8 @@ pub fn precreate_overlay(app: &AppHandle) {
                 // open a user-visible session.
                 let screens = get_native_screens();
                 if let Some(primary) = screens.first() {
-                    let _ = position_overlay_native(panel.as_panel(), primary);
+                    let caption = app.state::<AppState>().live_transcript.load(Ordering::SeqCst);
+                    let _ = position_overlay_native(panel.as_panel(), primary, caption);
                 }
 
                 // Do NOT show — leave hidden until first recording
@@ -749,8 +847,10 @@ fn show_overlay_panel(app: &AppHandle, interactive: bool) {
 
             // 2. Position while hidden. Record the session state so that
             //    hide_overlay can tell user drags from auto-defaults.
-            if let Some(ref screen) = target_screen {
-                let session = position_overlay_native(panel.as_panel(), screen);
+            if let Some(screen) = &target_screen {
+                let caption = state.live_transcript.load(Ordering::SeqCst);
+                let session = position_overlay_native(panel.as_panel(), screen, caption);
+                crate::commands::overlay::publish_caption_side(&app, session.caption_below);
                 *state.overlay_session.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(session);
             }
@@ -824,8 +924,10 @@ fn show_overlay_panel(app: &AppHandle, interactive: bool) {
                 configure_overlay_panel(&panel);
 
                 // Position BEFORE showing; record session state.
-                if let Some(ref screen) = target_screen {
-                    let session = position_overlay_native(panel.as_panel(), screen);
+                if let Some(screen) = &target_screen {
+                    let caption = state.live_transcript.load(Ordering::SeqCst);
+                    let session = position_overlay_native(panel.as_panel(), screen, caption);
+                    crate::commands::overlay::publish_caption_side(&app, session.caption_below);
                     *state.overlay_session.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(session);
                 }
@@ -903,11 +1005,12 @@ fn hide_overlay_for(app: &AppHandle, generation: u64, revision: Option<u64>) {
                     // macOS "majority geometry" rule for spanning windows.
                     let center_x = frame.origin.x + frame.size.width / 2.0;
                     let center_y = frame.origin.y + frame.size.height / 2.0;
+                    let pill = pill_origin((frame.origin.x, frame.origin.y), sess.caption_below);
                     let screens = get_native_screens();
                     if let Some(idx) =
                         screen_containing_point(&screens, center_x, center_y)
                     {
-                        save_panel_position(panel_ref, screens[idx].display_id);
+                        save_panel_position(pill, screens[idx].display_id);
                     } else {
                         log::info!(
                             "Overlay was dragged off all screens; cannot persist \
@@ -1065,28 +1168,25 @@ fn save_overlay_positions(positions: &OverlayPositions) {
     }
 }
 
-/// Save the current panel position for a specific display. This is the
+/// Save the pill origin of the panel for a specific display. This is the
 /// *only* write site; every entry it creates carries
 /// `OVERLAY_POSITION_SCHEMA` so that the loader accepts it.
-fn save_panel_position(panel: &tauri_nspanel::objc2_app_kit::NSPanel, display_id: u32) {
+fn save_panel_position(pill: (f64, f64), display_id: u32) {
     // Build-time guard: bumping the schema should force a loader update.
     debug_assert_eq!(
         OVERLAY_POSITION_SCHEMA, 2,
         "bump OVERLAY_POSITION_SCHEMA and extend the load filter together"
     );
-    let frame: tauri_nspanel::objc2_foundation::NSRect = unsafe {
-        tauri_nspanel::objc2::msg_send![panel, frame]
-    };
     let mut positions = load_overlay_positions();
     positions.insert(display_id.to_string(), SavedOverlayPosition {
-        x: frame.origin.x,
-        y: frame.origin.y,
+        x: pill.0,
+        y: pill.1,
         schema: OVERLAY_POSITION_SCHEMA,
     });
     save_overlay_positions(&positions);
     log::info!(
         "Saved overlay position ({:.0}, {:.0}) for display {} (schema {})",
-        frame.origin.x, frame.origin.y, display_id, OVERLAY_POSITION_SCHEMA
+        pill.0, pill.1, display_id, OVERLAY_POSITION_SCHEMA
     );
 }
 
@@ -1105,7 +1205,7 @@ fn get_saved_position(
     let fits_x = saved.x >= visible.origin.x
         && saved.x + OVERLAY_WIDTH <= visible.origin.x + visible.size.width;
     let fits_y = saved.y >= visible.origin.y
-        && saved.y + OVERLAY_HEIGHT <= visible.origin.y + visible.size.height;
+        && saved.y + PILL_REGION_HEIGHT <= visible.origin.y + visible.size.height;
 
     if !fits_x || !fits_y {
         log::info!(
@@ -1313,7 +1413,8 @@ fn select_target_screen(target_pid: i32) -> Option<NativeScreen> {
     Some(screens[0])
 }
 
-/// Position the overlay on the target screen using native Cocoa APIs.
+/// Position and size the overlay on the target screen using native Cocoa
+/// APIs. `caption`: the window has room for the live caption.
 ///
 /// Always computes the default bottom-center position; if the user has a
 /// valid saved position for this display, uses that instead. Returns an
@@ -1323,6 +1424,7 @@ fn select_target_screen(target_pid: i32) -> Option<NativeScreen> {
 fn position_overlay_native(
     panel: &tauri_nspanel::objc2_app_kit::NSPanel,
     target: &NativeScreen,
+    caption: bool,
 ) -> OverlaySession {
     let vis = &target.visible_frame;
     let margin_bottom: f64 = 8.0;
@@ -1333,19 +1435,23 @@ fn position_overlay_native(
         vis.origin.y + margin_bottom,
     );
 
-    let (x, y) = match get_saved_position(target.display_id, vis) {
+    let pill = match get_saved_position(target.display_id, vis) {
         Some(saved) => saved,
         None        => default_origin,
     };
+    let ((x, y), height, caption_below) =
+        overlay_frame(pill, caption, vis.origin.y, vis.origin.y + vis.size.height);
 
     unsafe {
-        let origin = tauri_nspanel::objc2_foundation::NSPoint { x, y };
-        let _: () = tauri_nspanel::objc2::msg_send![panel, setFrameOrigin: origin];
+        use tauri_nspanel::objc2_foundation::{NSPoint, NSRect, NSSize};
+        let frame = NSRect { origin: NSPoint { x, y }, size: NSSize { width: OVERLAY_WIDTH, height } };
+        let _: () = tauri_nspanel::objc2::msg_send![panel, setFrame: frame, display: true];
     }
 
     log::info!(
-        "Overlay positioned at ({:.0},{:.0}) on display {} — default=({:.0},{:.0}) visible=({:.0},{:.0} {:.0}x{:.0})",
+        "Overlay positioned at ({:.0},{:.0}) on display {}, caption {} — default=({:.0},{:.0}) visible=({:.0},{:.0} {:.0}x{:.0})",
         x, y, target.display_id,
+        if caption_below { "below" } else { "above" },
         default_origin.0, default_origin.1,
         vis.origin.x, vis.origin.y, vis.size.width, vis.size.height,
     );
@@ -1354,6 +1460,7 @@ fn position_overlay_native(
         display_id: target.display_id,
         default_origin,
         applied_origin: (x, y),
+        caption_below,
     }
 }
 

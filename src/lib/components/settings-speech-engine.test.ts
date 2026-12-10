@@ -56,7 +56,12 @@ it('shows the AWS options after AWS Transcribe is selected and writes each one t
   expect(getAwsTranscribeOptions).toHaveBeenCalledOnce();
   expect(labels('AWS profile')).toEqual(['Choose a profile', 'default', 'work']);
   expect(labels('Region')).toEqual(['Choose a Region', 'US East (N. Virginia) (us-east-1)', 'US West (Oregon) (us-west-2)']);
+  expect(target.textContent).toContain('SottoASR sends the audio to Amazon Transcribe while you dictate, in this Region, with your AWS account.');
+  expect(target.textContent).toContain('If you cancel a recording, AWS already has the audio up to the moment you cancel.');
+  settingsStore.update('live_transcript', false); flushSync();
+  expect(target.textContent).toContain('SottoASR sends the audio of each completed dictation to Amazon Transcribe, in this Region, with your AWS account.');
   expect(target.textContent).toContain('A cancelled recording is not sent.');
+  expect(target.textContent).not.toContain('while you dictate');
 
   choose('AWS profile', 'default');
   expect(settingsStore.current.aws_transcribe.profile).toBe('default');

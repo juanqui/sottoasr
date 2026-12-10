@@ -50,7 +50,22 @@ export interface OverlaySnapshot {
 	generation: number;
 	state: AppStateEnum;
 	started_at_ms: number | null;
+	/** True while a stopped dictation waits for the speech model to load. */
+	loading_model: boolean;
+	/** True: the live caption goes below the pill. False: above it. */
+	caption_below: boolean;
 	error: { event: string; payload: DictationError } | null;
+}
+
+/**
+ * Payload of the `live-transcript` event. The caption shows `stable + volatile`.
+ * `stable` no longer changes, but only its recent tail is sent, so it can begin mid-sentence.
+ * The next event can rewrite `volatile`.
+ */
+export interface LiveTranscriptUpdate {
+	generation: number;
+	stable: string;
+	volatile: string;
 }
 
 export function getOverlaySnapshot(): Promise<OverlaySnapshot> {
@@ -131,6 +146,8 @@ export interface Settings {
 	/** cpal input device name; null or absent follows the system default. */
 	input_device?: string | null;
 	sound_cues: boolean;
+	/** Transcribe while the user speaks: a caption in the overlay, and a sooner paste. */
+	live_transcript: boolean;
 	/** Days to keep history; 0 keeps entries until the user deletes them. */
 	history_retention_days: number;
 	/** Days to keep retained recordings; 0 keeps them until the user deletes them. */

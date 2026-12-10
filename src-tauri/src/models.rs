@@ -268,6 +268,11 @@ pub struct Settings {
     /// Play a system sound when recording starts, stops, is cancelled or fails.
     #[serde(default)]
     pub sound_cues: bool,
+    /// Transcribe while the user speaks: the overlay shows the words, and
+    /// the text is ready sooner after the stop. With AWS Transcribe, the
+    /// audio is then sent during the recording.
+    #[serde(default = "default_true")]
+    pub live_transcript: bool,
     /// Delete history entries older than this many days. `0` keeps them until
     /// the user deletes them.
     #[serde(default)]
@@ -406,6 +411,7 @@ impl Default for Settings {
             auto_check_updates: true,
             input_device: None,
             sound_cues: false,
+            live_transcript: true,
             history_retention_days: 0,
             audio_retention_days: 0,
             speech_engine: SpeechEngine::default(),
@@ -626,6 +632,7 @@ mod tests {
         assert!(s.restore_focus_before_paste);
         assert!(s.input_device.is_none());
         assert!(!s.sound_cues);
+        assert!(s.live_transcript);
         assert_eq!(s.history_retention_days, 0);
         assert_eq!(s.audio_retention_days, 0);
         assert!(!s.launch_at_login);
@@ -682,6 +689,7 @@ mod tests {
         assert!(s.restore_focus_before_paste); // default_true
         assert!(!s.llm_cleanup_enabled); // default false
         assert!(s.auto_check_updates); // default_true
+        assert!(s.live_transcript); // default_true
         assert_eq!(s.open_settings_shortcut, "CommandOrControl+Shift+Comma"); // default_open_settings_shortcut
         assert!(s.push_to_talk_shortcut_alt.is_none());
         assert!(s.toggle_shortcut_alt.is_none());

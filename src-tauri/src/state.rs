@@ -20,9 +20,11 @@ pub struct OverlaySession {
     /// The exact (x, y) the default formula produced for this display,
     /// before any user interaction.
     pub default_origin: (f64, f64),
-    /// The exact (x, y) we finally set — either `default_origin` or a
+    /// The exact window origin we finally set, for `default_origin` or a
     /// valid restored user position.
     pub applied_origin: (f64, f64),
+    /// The window was placed with its caption area below the pill.
+    pub caption_below: bool,
 }
 
 pub struct AppState {
@@ -38,6 +40,7 @@ pub struct AppState {
     pub show_overlay: AtomicBool,
     pub sound_cues: AtomicBool,
     pub input_device: StdMutex<Option<String>>,
+    pub live_transcript: AtomicBool,
     /// Set by "Quit Anyway": exit proceeds even while a dictation is in flight.
     pub force_exit: AtomicBool,
     pub last_transcription: TokioMutex<Option<Transcription>>,
@@ -57,6 +60,11 @@ pub struct AppState {
     pub(crate) recording_writer: StdMutex<Option<crate::audio::recovery::RecordingWriter>>,
     pub(crate) recording_audio_path: StdMutex<Option<std::path::PathBuf>>,
     pub(crate) recording_storage_error: StdMutex<Option<String>>,
+    /// The audio feed of the recording that just started, until
+    /// `pipeline::start` gives it to a live transcription.
+    pub(crate) tapped_audio: StdMutex<Option<crate::audio::recovery::TappedAudio>>,
+    /// The live transcription of the recording in progress.
+    pub(crate) live: StdMutex<Option<crate::asr::live::LiveHandle>>,
     // ASR engine
     pub asr_engine: SharedAsrEngine,
     pub vocabulary_operation: TokioMutex<()>,
@@ -170,6 +178,7 @@ impl AppState {
         let show_overlay = AtomicBool::new(settings.show_overlay);
         let sound_cues = AtomicBool::new(settings.sound_cues);
         let input_device = StdMutex::new(settings.input_device.clone());
+        let live_transcript = AtomicBool::new(settings.live_transcript);
         Self {
             current_state: StdMutex::new(AppStateEnum::Idle),
             settings: TokioMutex::new(settings),
@@ -178,6 +187,7 @@ impl AppState {
             is_exiting: AtomicBool::new(false),
             settings_load_error: StdMutex::new(settings_load_error),
             show_overlay,
+            live_transcript,
             sound_cues,
             input_device,
             force_exit: AtomicBool::new(false),
@@ -192,6 +202,8 @@ impl AppState {
             capture_health: Default::default(),
             recording_writer: StdMutex::new(None),
             recording_audio_path: StdMutex::new(None),
+            tapped_audio: StdMutex::new(None),
+            live: StdMutex::new(None),
             recording_storage_error: StdMutex::new(None),
             asr_engine: std::sync::Arc::new(TokioMutex::new(asr)),
             vocabulary_operation: TokioMutex::new(()),
@@ -224,6 +236,12 @@ impl AppState {
         self.show_overlay.store(settings.show_overlay, Ordering::SeqCst);
         self.sound_cues.store(settings.sound_cues, Ordering::SeqCst);
         *self.input_device.lock().unwrap_or_else(|error| error.into_inner()) = settings.input_device.clone();
+        self.live_transcript.store(settings.live_transcript, Ordering::SeqCst);
+        if !settings.live_transcript {
+            // Off means off at once: a live transcription in progress ends,
+            // and with it a cloud request that receives the recording.
+            *self.live.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
     }
 
     /// Whether the installed engine sends audio to a cloud service.

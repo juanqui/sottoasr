@@ -1,14 +1,17 @@
 //! Amazon Transcribe as a speech engine: the optional cloud mode.
 //!
 //! The engine holds no model. Each dictation is one `StartStreamTranscription`
-//! request: the recorded WAV is read in pieces, resampled to 16 kHz PCM and
-//! sent as 100 ms events, and the final results are joined to the text. The
-//! AWS SDK resolves the credentials of the selected profile and signs the
-//! request; SottoASR stores no credential. The measurements behind each
-//! choice are in docs/specs/2026-11-20-aws-transcribe-cloud-mode.md.
+//! request: 16 kHz PCM in 100 ms events, and the final results joined to the
+//! text. A live transcription sends the audio while it is recorded and shows
+//! the partial results (`live`). Without one, or when it fails, the recorded
+//! WAV is read in pieces and sent after the stop. The AWS SDK resolves the
+//! credentials of the selected profile and signs the request; SottoASR
+//! stores no credential. The measurements behind each choice are in
+//! docs/specs/2026-11-20-aws-transcribe-cloud-mode.md.
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -21,7 +24,10 @@ use aws_sdk_transcribestreaming::types::{AudioEvent, AudioStream, LanguageCode, 
 use aws_sdk_transcribestreaming::Client;
 
 use super::engine::{AsrEngine, AsrResult};
+use super::live::{Caption, LiveContext, LiveTask, LiveTranscript, LiveUpdate};
+use crate::audio::recovery::TappedAudio;
 use crate::audio::resample::{Resampler16k, TARGET_RATE};
+use crate::audio::wav::TRAILING_SILENCE_MS;
 use crate::aws::profiles::{self as aws_profiles, AwsProfile};
 use crate::aws::{self, Cause};
 use crate::models::AwsTranscribeSettings;
@@ -56,6 +62,11 @@ pub const REGIONS: [(&str, &str); 20] = [
 /// 100 ms of 16 kHz audio per event: inside the 50 to 200 ms that AWS
 /// recommends. 50 ms events changed a word in the measurements.
 const EVENT_SAMPLES: usize = 1_600;
+
+/// Events of a live request that wait for the service: 0.8 s of audio.
+/// When the service takes them more slowly than the microphone delivers,
+/// the audio waits in the tap, which has its own limit.
+const LIVE_EVENT_QUEUE: usize = 8;
 
 /// The language codes that the streaming API of this SDK version accepts.
 pub fn languages() -> &'static [&'static str] {
@@ -134,32 +145,9 @@ impl Input {
     fn open(&self) -> Result<PcmSource, String> {
         let (read, rate, duration_secs): (ReadBlock, u32, f64) = match self {
             Input::File(path) => {
-                let failed = |error: hound::Error| format!("Could not read the recording: {error}");
-                let mut reader = hound::WavReader::open(path).map_err(failed)?;
-                let spec = reader.spec();
-                if spec.channels == 0 || spec.sample_rate == 0 {
-                    return Err("Could not read the recording: it has no audio format.".into());
-                }
-                let channels = spec.channels as usize;
-                let float = spec.sample_format == hound::SampleFormat::Float;
-                let scale = 1.0 / (1_i64 << spec.bits_per_sample.clamp(1, 32).saturating_sub(1)) as f32;
-                // About 100 ms of the recording per block.
-                let count = (spec.sample_rate as usize / 10).max(1) * channels;
-                let duration_secs = reader.duration() as f64 / spec.sample_rate as f64;
-                let read = move || -> Result<Vec<f32>, String> {
-                    let mut values = Vec::with_capacity(count);
-                    if float {
-                        for sample in reader.samples::<f32>().take(count) {
-                            values.push(sample.map_err(failed)?);
-                        }
-                    } else {
-                        for sample in reader.samples::<i32>().take(count) {
-                            values.push(sample.map_err(failed)? as f32 * scale);
-                        }
-                    }
-                    Ok(values.chunks_exact(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32).collect())
-                };
-                (Box::new(read), spec.sample_rate, duration_secs)
+                let mut recording = crate::audio::wav::MonoWav::open(path)?;
+                let (rate, duration_secs) = (recording.sample_rate, recording.duration_secs);
+                (Box::new(move || recording.next_block()), rate, duration_secs)
             }
             Input::Samples { samples, rate } => {
                 let (samples, rate) = (Arc::clone(samples), *rate);
@@ -201,19 +189,29 @@ impl PcmSource {
                 self.resampler.push(&block, &mut self.ready)?;
             }
         }
-        if self.ready.is_empty() {
-            return Ok(None);
-        }
-        let count = self.ready.len().min(EVENT_SAMPLES);
-        Ok(Some(self.ready.drain(..count)
-            .flat_map(|sample| ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes())
-            .collect()))
+        Ok(pcm_event(&mut self.ready))
     }
 }
 
-/// The audio events of a request. The SDK polls this only while the service
-/// accepts data, so the file is read at the speed of the service. A read
-/// error ends the audio and is left in `read_error`.
+/// Takes the next event of at most 100 ms from `ready`, as little-endian
+/// 16-bit samples. `None` when nothing is ready.
+fn pcm_event(ready: &mut Vec<f32>) -> Option<Vec<u8>> {
+    if ready.is_empty() {
+        return None;
+    }
+    let count = ready.len().min(EVENT_SAMPLES);
+    Some(ready.drain(..count)
+        .flat_map(|sample| ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes())
+        .collect())
+}
+
+fn audio_event(bytes: Vec<u8>) -> Result<AudioStream, AudioStreamError> {
+    Ok(AudioStream::AudioEvent(AudioEvent::builder().audio_chunk(Blob::new(bytes)).build()))
+}
+
+/// The audio events of a request for a recording. The SDK polls this only
+/// while the service accepts data, so the file is read at the speed of the
+/// service. A read error ends the audio and is left in `read_error`.
 fn audio_events(
     source: PcmSource,
     read_error: Arc<Mutex<Option<String>>>,
@@ -223,7 +221,7 @@ fn audio_events(
     futures_util::stream::poll_fn(move |_| {
         let source = source.get_mut().unwrap_or_else(|error| error.into_inner());
         Poll::Ready(match source.next_event() {
-            Ok(Some(bytes)) => Some(Ok(AudioStream::AudioEvent(AudioEvent::builder().audio_chunk(Blob::new(bytes)).build()))),
+            Ok(Some(bytes)) => Some(audio_event(bytes)),
             Ok(None) => None,
             Err(error) => {
                 *read_error.lock().unwrap_or_else(|error| error.into_inner()) = Some(error);
@@ -233,6 +231,80 @@ fn audio_events(
     })
 }
 
+/// Reads the recording in progress from `audio` and sends it to `events` as
+/// 16 kHz PCM, 100 ms at a time, while it arrives. After the last chunk it
+/// sends the silence that a stopped recording gets in its file, so the
+/// service hears what it hears from the file. Returns the capture-rate
+/// samples that it sent.
+async fn pump_live_audio(mut audio: TappedAudio, events: tokio::sync::mpsc::Sender<Vec<u8>>) -> Result<usize, String> {
+    let mut resampler = Resampler16k::new(audio.sample_rate)?;
+    let mut ready = Vec::with_capacity(2 * EVENT_SAMPLES);
+    let mut source_samples = 0;
+    let mut ended = false;
+    loop {
+        while ready.len() < EVENT_SAMPLES && !ended {
+            match audio.recv().await {
+                Some(chunk) => {
+                    source_samples += chunk.len();
+                    resampler.push(&chunk, &mut ready)?;
+                }
+                None if audio.truncated() => return Err("it fell behind the microphone".into()),
+                None => {
+                    let silence = audio.sample_rate as u64 * TRAILING_SILENCE_MS as u64 / 1000;
+                    resampler.push(&vec![0.0; silence as usize], &mut ready)?;
+                    resampler.finish(&mut ready)?;
+                    ended = true;
+                }
+            }
+        }
+        let Some(event) = pcm_event(&mut ready) else { return Ok(source_samples) };
+        if events.send(event).await.is_err() {
+            return Err("Amazon Transcribe ended the request before the recording ended".into());
+        }
+    }
+}
+
+/// The text of a request while its results arrive.
+#[derive(Default)]
+struct Transcript {
+    /// The final results so far.
+    parts: Vec<String>,
+    /// The newest result that can still change.
+    partial: String,
+}
+
+impl Transcript {
+    /// Takes the results of one event. A final result joins the text; a
+    /// partial result replaces the one before it.
+    fn take(&mut self, results: Vec<aws_sdk_transcribestreaming::types::Result>) {
+        for result in results {
+            let partial = result.is_partial;
+            let text = result.alternatives.unwrap_or_default().into_iter().next()
+                .and_then(|alternative| alternative.transcript)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+            if partial {
+                self.partial = text.unwrap_or_default();
+            } else {
+                self.parts.extend(text);
+                self.partial.clear();
+            }
+        }
+    }
+
+    /// The text so far, the final results and then the partial one, and
+    /// the length of the part that is final.
+    fn text(&self, separator: &str) -> (String, usize) {
+        let mut text = self.parts.join(separator);
+        if !text.is_empty() && !self.partial.is_empty() {
+            text.push_str(separator);
+        }
+        let settled = text.len();
+        text.push_str(&self.partial);
+        (text, settled)
+    }
+}
+
 /// Why a request gave no text, as a sentence for the user.
 struct Failed {
     text: String,
@@ -240,44 +312,107 @@ struct Failed {
     retry: bool,
 }
 
-/// One request: sends the audio and joins the final results.
-async fn request(client: &Client, target: &Target, source: PcmSource) -> Result<String, Failed> {
-    let read_error = Arc::new(Mutex::new(None));
+/// One request: sends `audio` and joins the final results. `on_results`
+/// sees the text after each event with results.
+async fn receive(
+    client: &Client,
+    target: &Target,
+    audio: impl futures_util::Stream<Item = Result<AudioStream, AudioStreamError>> + Send + Sync + 'static,
+    mut on_results: impl FnMut(&Transcript),
+) -> Result<String, Failed> {
     let mut call = client.start_stream_transcription()
         .language_code(LanguageCode::from(target.language.as_str()))
         .media_sample_rate_hertz(TARGET_RATE as i32)
         .media_encoding(MediaEncoding::Pcm)
-        .audio_stream(audio_events(source, Arc::clone(&read_error)).into());
+        .audio_stream(audio.into());
     if let Some(name) = &target.vocabulary_name {
         call = call.vocabulary_name(name);
     }
-    let received = async {
-        let mut output = call.send().await.map_err(|error| failed(&error, target, true))?;
-        let mut parts: Vec<String> = Vec::new();
-        loop {
-            match output.transcript_result_stream.recv().await {
-                Ok(Some(TranscriptResultStream::TranscriptEvent(event))) => {
-                    let results = event.transcript.and_then(|transcript| transcript.results).unwrap_or_default();
-                    for result in results.into_iter().filter(|result| !result.is_partial) {
-                        let text = result.alternatives.unwrap_or_default().into_iter().next()
-                            .and_then(|alternative| alternative.transcript)
-                            .map(|text| text.trim().to_owned())
-                            .filter(|text| !text.is_empty());
-                        parts.extend(text);
-                    }
+    let mut output = call.send().await.map_err(|error| failed(&error, target, true))?;
+    let mut transcript = Transcript::default();
+    loop {
+        match output.transcript_result_stream.recv().await {
+            Ok(Some(TranscriptResultStream::TranscriptEvent(event))) => {
+                let results = event.transcript.and_then(|transcript| transcript.results).unwrap_or_default();
+                if !results.is_empty() {
+                    transcript.take(results);
+                    on_results(&transcript);
                 }
-                Ok(Some(_)) => {}
-                Ok(None) => return Ok(parts),
-                Err(error) => return Err(failed(&error, target, false)),
             }
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(transcript.parts.join(separator(&target.language))),
+            Err(error) => return Err(failed(&error, target, false)),
         }
-    }.await;
+    }
+}
+
+/// The request for a recording that is complete.
+async fn request(client: &Client, target: &Target, source: PcmSource) -> Result<String, Failed> {
+    let read_error = Arc::new(Mutex::new(None));
+    let received = receive(client, target, audio_events(source, Arc::clone(&read_error)), |_| {}).await;
     // A recording that could not be read ends the audio early. That is the
     // cause to report, whatever the service then answered.
     if let Some(error) = read_error.lock().unwrap_or_else(|error| error.into_inner()).take() {
         return Err(Failed { text: error, retry: false });
     }
-    Ok(received?.join(separator(&target.language)))
+    received
+}
+
+/// The audio of a live request: the events that the pump made. After
+/// `abandoned` is set, the audio ends at once, without the events that
+/// still wait: the SDK sends the audio from a task of its own, which
+/// continues after the request was given up.
+fn live_audio(
+    mut events: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    abandoned: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = Result<AudioStream, AudioStreamError>> + Send + Sync + 'static {
+    futures_util::stream::poll_fn(move |context| {
+        if abandoned.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        events.poll_recv(context).map(|event| event.map(audio_event))
+    })
+}
+
+/// Sets its flag when it is dropped.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// The request for a recording in progress: the service receives the audio
+/// while it is recorded, and `on_update` receives the text so far. Fails
+/// without a second request when the connection or the service fails: the
+/// audio that was sent is gone, and the pipeline sends the file after the stop.
+/// When the caller drops this future (a cancel), no more audio is sent.
+async fn live_request(
+    session: &Session,
+    audio: TappedAudio,
+    on_update: Box<dyn Fn(LiveUpdate) + Send + Sync>,
+) -> Result<LiveTranscript, String> {
+    let (events, receiver) = tokio::sync::mpsc::channel(LIVE_EVENT_QUEUE);
+    let separator = separator(&session.target.language);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let stream = live_audio(receiver, Arc::clone(&abandoned));
+    let _abandon = SetOnDrop(abandoned);
+    // The final results are stable, and so are the words of the partial
+    // result that the result before it also had.
+    let mut caption = Caption::default();
+    let received = async {
+        let show = |transcript: &Transcript| {
+            let (text, settled) = transcript.text(separator);
+            on_update(caption.update(&text, settled));
+        };
+        receive(&session.client, &session.target, stream, show).await.map_err(|failure| failure.text)
+    };
+    // The first failure ends both: no audio goes to a request that failed,
+    // and no request stays open for audio that stopped.
+    let (source_samples, text) = tokio::try_join!(pump_live_audio(audio, events), received)?;
+    on_update(LiveUpdate { stable: text.clone(), volatile: String::new() });
+    Ok(LiveTranscript { text, source_samples, authoritative: true })
 }
 
 /// Japanese and Chinese have no space between the parts of a text.
@@ -346,30 +481,36 @@ struct Session {
     client: Client,
 }
 
+/// The session leaves `kept` for a request and returns only after a
+/// success. After a failure, the next request reads the AWS files again:
+/// the user can sign in or repair them and try again.
+async fn open_session(kept: &Mutex<Option<Session>>, settings: &AwsTranscribeSettings) -> Result<Session, String> {
+    let session = kept.lock().unwrap_or_else(|error| error.into_inner()).take();
+    match session {
+        Some(session) => Ok(session),
+        None => {
+            let target = resolve(settings, &aws_profiles::list().await?)?;
+            let client = client(&target).await;
+            Ok(Session { target, client })
+        }
+    }
+}
+
 /// The cloud speech engine. It never holds a model.
 pub struct TranscribeEngine {
     settings: AwsTranscribeSettings,
-    session: Option<Session>,
+    /// Shared with a live transcription, which runs without the engine lock.
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 impl TranscribeEngine {
     pub fn new(settings: AwsTranscribeSettings) -> Self {
-        Self { settings, session: None }
+        Self { settings, session: Arc::default() }
     }
 
     async fn transcribe(&mut self, input: Input) -> Result<AsrResult, String> {
         let started = Instant::now();
-        // The session leaves the engine for the request and returns only
-        // after a success. After a failure, the next request reads the AWS
-        // files again: the user can sign in or repair them and try again.
-        let session = match self.session.take() {
-            Some(session) => session,
-            None => {
-                let target = resolve(&self.settings, &aws_profiles::list().await?)?;
-                let client = client(&target).await;
-                Session { target, client }
-            }
-        };
+        let session = open_session(&self.session, &self.settings).await?;
         let mut retried = false;
         let (text, duration_secs) = loop {
             let source = input.open()?;
@@ -390,7 +531,7 @@ impl TranscribeEngine {
             "AWS Transcribe: {duration_secs:.1}s of audio in {processing_time_secs:.1}s ({}, profile {})",
             session.target.region, session.target.profile
         );
-        self.session = Some(session);
+        *self.session.lock().unwrap_or_else(|error| error.into_inner()) = Some(session);
         Ok(AsrResult {
             text,
             unboosted_text: None,
@@ -434,6 +575,25 @@ impl AsrEngine for TranscribeEngine {
     fn backend_name(&self) -> &'static str {
         BACKEND_NAME
     }
+
+    /// One request for the recording in progress. The audio leaves this Mac
+    /// while the user speaks.
+    fn live(&mut self, context: LiveContext) -> Option<LiveTask> {
+        let settings = self.settings.clone();
+        let kept = Arc::clone(&self.session);
+        Some(Box::pin(async move {
+            let LiveContext { audio, on_update, .. } = context;
+            let session = open_session(&kept, &settings).await?;
+            let started = Instant::now();
+            let transcript = live_request(&session, audio, on_update).await?;
+            log::info!(
+                "AWS Transcribe: live request of {:.1}s ({}, profile {})",
+                started.elapsed().as_secs_f64(), session.target.region, session.target.profile
+            );
+            *kept.lock().unwrap_or_else(|error| error.into_inner()) = Some(session);
+            Ok(transcript)
+        }))
+    }
 }
 
 /// The result of a connection test.
@@ -453,7 +613,8 @@ pub async fn test_connection(settings: &AwsTranscribeSettings) -> Result<Connect
     let mut engine = TranscribeEngine::new(settings);
     let silence = Input::Samples { samples: Arc::new(vec![0.0; TARGET_RATE as usize]), rate: TARGET_RATE };
     let result = engine.transcribe(silence).await?;
-    let region = engine.session.map(|session| session.target.region).unwrap_or_default();
+    let session = engine.session.lock().unwrap_or_else(|error| error.into_inner()).take();
+    let region = session.map(|session| session.target.region).unwrap_or_default();
     Ok(ConnectionTest { region, seconds: result.processing_time_secs })
 }
 
@@ -634,6 +795,132 @@ mod tests {
         assert_eq!(separator("de-CH"), " ");
         assert_eq!(separator("ja-JP"), "");
         assert_eq!(separator("zh-TW"), "");
+    }
+
+    fn result(text: &str, partial: bool) -> aws_sdk_transcribestreaming::types::Result {
+        use aws_sdk_transcribestreaming::types::Alternative;
+        aws_sdk_transcribestreaming::types::Result::builder()
+            .is_partial(partial)
+            .alternatives(Alternative::builder().transcript(text).build())
+            .build()
+    }
+
+    #[test]
+    fn final_results_and_the_words_that_two_partial_results_share_are_stable() {
+        let mut transcript = Transcript::default();
+        let mut caption = Caption::default();
+        let mut shown = |transcript: &Transcript, separator: &str| {
+            let (text, settled) = transcript.text(separator);
+            let update = caption.update(&text, settled);
+            (update.stable, update.volatile)
+        };
+        transcript.take(vec![result("the morn", true)]);
+        assert_eq!(shown(&transcript, " "), ("".into(), "the morn".into()));
+        transcript.take(vec![result("the morning train", true)]);
+        assert_eq!(shown(&transcript, " "), ("the ".into(), "morning train".into()));
+        // The final result changes a letter of the partial one: it is stable at once.
+        transcript.take(vec![result(" The morning train left. ", false)]);
+        assert_eq!(shown(&transcript, " "), ("The morning train left.".into(), "".into()));
+        // One event can end a result and start the next one.
+        transcript.take(vec![result("Please send", false), result("the rev", true)]);
+        assert_eq!(shown(&transcript, " "), ("The morning train left. Please send ".into(), "the rev".into()));
+        transcript.take(vec![result("the revised budget", true)]);
+        assert_eq!(shown(&transcript, " "), ("The morning train left. Please send the ".into(), "revised budget".into()));
+        // A result without text changes nothing but ends the partial one.
+        transcript.take(vec![result("", false)]);
+        assert_eq!(transcript.parts, ["The morning train left.", "Please send"]);
+        assert_eq!(transcript.text(""), ("The morning train left.Please send".into(), 34));
+    }
+
+    /// Every event that the pump sends for `chunks` of a recording, and its result.
+    async fn pumped(rate: u32, chunks: Vec<Vec<f32>>) -> (Vec<u8>, Vec<usize>, Result<usize, String>) {
+        let (tap, outlet) = crate::audio::recovery::audio_tap();
+        let (events, mut receiver) = tokio::sync::mpsc::channel(LIVE_EVENT_QUEUE);
+        let pump = tokio::spawn(pump_live_audio(outlet.at_rate(rate), events));
+        let feed = tokio::spawn(async move {
+            for chunk in chunks {
+                if !tap.send(chunk, rate) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let (mut bytes, mut sizes) = (Vec::new(), Vec::new());
+        while let Some(event) = receiver.recv().await {
+            sizes.push(event.len());
+            bytes.extend(event);
+        }
+        feed.await.unwrap();
+        (bytes, sizes, pump.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_live_recording_is_sent_as_the_events_of_its_file() {
+        // 1.05 s at 48 kHz, in buffers of a size that fits no block of the resampler.
+        let recorded: Vec<f32> = (0..50_400).map(|index| ((index % 200) as f32 / 100.0 - 1.0) * 0.5).collect();
+        let chunks = recorded.chunks(441).map(<[f32]>::to_vec).collect();
+        let (bytes, sizes, sent) = pumped(48_000, chunks).await;
+        assert_eq!(sent, Ok(50_400), "the count is in capture-rate samples");
+        assert_eq!(bytes.len() / 2, 16_800 + 12_000, "1.05 s and the 0.75 s of a stopped recording at 16 kHz");
+        assert!(sizes[..sizes.len() - 1].iter().all(|size| *size == 2 * EVENT_SAMPLES), "100 ms events: {sizes:?}");
+
+        // The file of this recording has the same samples and the stop padding.
+        let mut file = recorded;
+        file.extend(std::iter::repeat_n(0.0, 36_000));
+        let (events, _) = all_events(&Input::Samples { samples: Arc::new(file), rate: 48_000 });
+        assert_eq!(bytes, events.concat(), "the service receives the audio of the file");
+    }
+
+    #[tokio::test]
+    async fn a_live_recording_that_fell_behind_or_lost_its_request_is_an_error() {
+        // More than the tap holds: the writer stops the feed.
+        let (_, _, sent) = pumped(16_000, vec![vec![0.1; 16_000], vec![0.1; 160_001]]).await;
+        assert!(sent.unwrap_err().contains("fell behind"));
+
+        // The request ended: nothing takes the events.
+        let (tap, outlet) = crate::audio::recovery::audio_tap();
+        let (events, receiver) = tokio::sync::mpsc::channel(LIVE_EVENT_QUEUE);
+        drop(receiver);
+        assert!(tap.send(vec![0.1; 16_000], 16_000));
+        let error = pump_live_audio(outlet.at_rate(16_000), events).await.unwrap_err();
+        assert!(error.contains("ended the request"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_live_request_that_was_given_up_sends_no_event_that_still_waits() {
+        use futures_util::StreamExt;
+        let (events, receiver) = tokio::sync::mpsc::channel(LIVE_EVENT_QUEUE);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let mut audio = std::pin::pin!(live_audio(receiver, Arc::clone(&abandoned)));
+        for _ in 0..3 {
+            events.send(vec![0_u8; 2 * EVENT_SAMPLES]).await.unwrap();
+        }
+        assert!(audio.next().await.is_some(), "an event goes out while the request is in progress");
+        drop(SetOnDrop(abandoned));
+        assert!(audio.next().await.is_none(), "two events waited; the audio ends without them");
+
+        // Without that, the audio ends after the last event of the pump.
+        let (events, receiver) = tokio::sync::mpsc::channel(LIVE_EVENT_QUEUE);
+        let mut audio = std::pin::pin!(live_audio(receiver, Arc::default()));
+        events.send(vec![0_u8; 4]).await.unwrap();
+        drop(events);
+        assert!(audio.next().await.is_some());
+        assert!(audio.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_engine_starts_a_live_request_that_fails_without_an_aws_profile() {
+        let mut engine = TranscribeEngine::new(settings(None, Some("us-west-2")));
+        let (_tap, outlet) = crate::audio::recovery::audio_tap();
+        let task = engine.live(LiveContext {
+            engine: Arc::new(tokio::sync::Mutex::new(Box::new(TranscribeEngine::new(settings(None, None))))),
+            audio: outlet.at_rate(48_000),
+            language: "auto".into(),
+            transcript_mode: Default::default(),
+            on_update: Box::new(|_| {}),
+        }).expect("the cloud engine transcribes live");
+        // No request is made: the profile is checked first.
+        assert!(task.await.unwrap_err().contains("Choose an AWS profile"));
     }
 
     #[test]

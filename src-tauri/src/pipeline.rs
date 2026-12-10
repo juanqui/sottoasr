@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::asr::engine::AsrResult;
+use crate::asr::live::{LiveContext, LiveHandle, LiveUpdate};
 use crate::llm::cleanup::run_cleanup;
 use crate::models::{AppStateEnum, LlmCleanupStatus, Transcription};
 use crate::paste::backend::{write_text, ClipboardAction};
@@ -28,7 +29,18 @@ pub const WARNING_BEFORE_LIMIT_SECS: u64 = 60;
 /// Every transcription may take this long, plus half the recording's length.
 const ASR_BASE_DEADLINE: Duration = Duration::from_secs(60);
 
+/// The longest time a stopped dictation waits for a speech model that loads.
+const MODEL_LOAD_WAIT: Duration = Duration::from_secs(5 * 60);
+const MODEL_LOAD_POLL: Duration = Duration::from_millis(50);
+
+/// The longest time a stopped dictation waits for its live transcript. The
+/// last window takes about a second; after this wait, the recording is
+/// transcribed from its file instead.
+const LIVE_FINISH_WAIT: Duration = Duration::from_secs(15);
+
 pub(crate) const MODEL_LOADING_ERROR: &str = "Speech model is still loading; your recording was kept.";
+const MODEL_NOT_LOADED_ERROR: &str =
+    "Speech model is not loaded; your recording was kept. Open Settings to load it.";
 pub(crate) const ASR_STUCK_ERROR: &str =
     "Speech recognition is not responding; your recording was kept. Quit and reopen SottoASR.";
 const ASR_DEADLINE_ERROR: &str =
@@ -84,6 +96,9 @@ pub enum Outcome {
     Stale,
 }
 
+/// A task that the adapter runs in the background.
+pub type Background = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Overlay work the adapter finishes before the pipeline returns to Idle.
 pub type Linger<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -100,11 +115,19 @@ pub trait PipelineEvents: Send + Sync {
     /// The recording stops automatically in `remaining_secs`.
     fn time_warning(&self, remaining_secs: u64);
     fn failure(&self, failure: Failure);
+    /// A stopped dictation waits for the speech model to load (`true`), or
+    /// that wait ended (`false`).
+    fn model_loading(&self, loading: bool);
     fn cleanup_status(&self, status: &LlmCleanupStatus);
     fn paste_complete(&self, id: &str, clipboard_only: bool);
     fn transcription_saved(&self, transcription: &Transcription, saved: &Result<Vec<String>, String>);
     fn history_error(&self, error: &str);
     fn recordings_changed(&self);
+    /// Run `task` in the background until it ends.
+    fn spawn(&self, task: Background);
+    /// Where the live transcription of recording `generation` reports the
+    /// words so far.
+    fn live_caption(&self, generation: u64) -> Box<dyn Fn(LiveUpdate) + Send + Sync>;
     /// Called once per claimed recording, before the state returns to Idle.
     fn finished(&self, generation: u64, outcome: Outcome) -> Linger<'_>;
 }
@@ -136,6 +159,7 @@ pub fn start(
             events.phase(AppStateEnum::Recording);
             events.recording_started(generation);
             log::info!("Recording started — microphone active");
+            start_live(state, events, generation);
             Ok(generation)
         }
         Err(error) => {
@@ -148,6 +172,46 @@ pub fn start(
             Err(error)
         }
     }
+}
+
+/// Start the live transcription of the recording that just started, when
+/// capture opened an audio tap for it (the Live transcript setting).
+fn start_live(state: &AppState, events: &dyn PipelineEvents, generation: u64) {
+    let audio = state.tapped_audio.lock().unwrap_or_else(|error| error.into_inner()).take();
+    let mut live = state.live.lock().unwrap_or_else(|error| error.into_inner());
+    // An earlier recording's task stops here at the latest.
+    *live = None;
+    let Some(audio) = audio else { return };
+    // A stop or cancel that claimed the recording before this point took no
+    // handle. It takes `live` after its claim, so this check under the
+    // lock is enough: a task that starts here has a handle that a later
+    // stop takes.
+    if state.get_state() != AppStateEnum::Recording
+        || state.recording_generation.load(Ordering::SeqCst) != generation
+    {
+        return;
+    }
+    // A model that is not loaded cannot follow the recording, and an engine
+    // that does not answer cannot start. `complete` transcribes the file.
+    if state.asr_stuck.load(Ordering::SeqCst) || !matches!(speech_model_status(state), Some(Ok(()))) {
+        return;
+    }
+    // The start must not wait for a settings save that holds this lock.
+    let Ok(settings) = state.settings.try_lock() else {
+        log::info!("Settings are busy; this recording has no live transcription");
+        return;
+    };
+    let context = LiveContext {
+        engine: Arc::clone(&state.asr_engine),
+        audio,
+        language: settings.local_language.clone(),
+        transcript_mode: settings.local_transcript_mode,
+        on_update: events.live_caption(generation),
+    };
+    drop(settings);
+    let (handle, task) = crate::asr::live::live_job(generation, context);
+    events.spawn(Box::pin(task));
+    *live = Some(handle);
 }
 
 /// Wait out the recording limit, warning a minute before it. Returns true
@@ -180,6 +244,10 @@ pub struct StopJob {
     capture_error: Option<String>,
     vocabulary: Vec<String>,
     cancelled: bool,
+    /// Capture-rate samples in the recording, without the stop padding.
+    sample_count: usize,
+    /// The live transcription of this recording.
+    live: Option<LiveHandle>,
 }
 
 impl StopJob {
@@ -275,6 +343,10 @@ async fn finish_capture(
     generation: u64,
     cancelled: bool,
 ) -> Option<StopJob> {
+    // Dropping the handle stops the task. A cancelled recording ends a
+    // cloud engine's request at once: no more of its audio is sent.
+    let live = state.live.lock().unwrap_or_else(|error| error.into_inner()).take()
+        .filter(|live| live.generation == generation && !(cancelled && state.cloud_speech()));
     let finished = match crate::audio::capture::finish_recording_capture(state).await {
         Ok(finished) => finished,
         Err(error) => {
@@ -312,6 +384,8 @@ async fn finish_capture(
         capture_error: finished.capture_error,
         vocabulary,
         cancelled,
+        sample_count: finished.sample_count,
+        live,
     })
 }
 
@@ -319,16 +393,26 @@ async fn finish_capture(
 /// to Idle. The adapter spawns this; tests await it.
 pub async fn complete(state: &AppState, events: &dyn PipelineEvents, mut job: StopJob) {
     if job.cancelled && state.cloud_speech() {
-        // The user cancelled it, so its audio does not leave this Mac.
+        // The user cancelled it: its audio is not sent, or no longer sent
+        // when a live transcription had started.
         log::info!("Cancelled recording is not sent to the cloud speech service");
         let outcome = save_cancelled(state, events, &job, None).await;
         settle(state, events, job.generation, outcome).await;
         return;
     }
-    log::info!("Starting transcription...");
-    let vocabulary = std::mem::take(&mut job.vocabulary);
-    let path = job.audio_path.to_string_lossy().into_owned();
-    let outcome = match transcribe_with_deadline(state, path, vocabulary, job.duration_ms).await {
+    let transcribed = match live_result(state, &mut job).await {
+        Some(asr) => Ok(asr),
+        None => {
+            log::info!("Starting transcription...");
+            let vocabulary = std::mem::take(&mut job.vocabulary);
+            let path = job.audio_path.to_string_lossy().into_owned();
+            match speech_model_ready(state, |loading| events.model_loading(loading)).await {
+                Ok(()) => transcribe(state, path, vocabulary, job.duration_ms).await,
+                Err(error) => Err(error),
+            }
+        }
+    };
+    let outcome = match transcribed {
         Ok(asr) if job.cancelled => save_cancelled(state, events, &job, Some(asr)).await,
         Ok(asr) => deliver(state, events, &job, asr).await,
         Err(_) if job.is_stale(state) => {
@@ -344,6 +428,58 @@ pub async fn complete(state: &AppState, events: &dyn PipelineEvents, mut job: St
     settle(state, events, job.generation, outcome).await;
 }
 
+/// The transcript that the live transcription made during the recording.
+/// `None` when the recording must be transcribed from its file: there was
+/// no live transcription, it failed, it did not receive all the audio, or
+/// its text was a preview only.
+async fn live_result(state: &AppState, job: &mut StopJob) -> Option<AsrResult> {
+    let live = job.live.take()?;
+    // An engine that cannot transcribe now cannot finish the live task
+    // either. The file path waits for a loading model and reports the rest.
+    if state.asr_stuck.load(Ordering::SeqCst) || !matches!(speech_model_status(state), Some(Ok(()))) {
+        return None;
+    }
+    {
+        // The file path reads these options now; the text must be the one
+        // that path gives.
+        let settings = state.settings.lock().await;
+        if live.options != (settings.local_language.clone(), settings.local_transcript_mode) {
+            log::info!("The language or transcript mode changed during the recording; transcribing the recording");
+            return None;
+        }
+    }
+    let started = std::time::Instant::now();
+    match live.finish(LIVE_FINISH_WAIT).await {
+        Ok(live) if !live.authoritative => {
+            log::info!("The live transcript was a preview; transcribing the recording");
+            None
+        }
+        Ok(live) if live.source_samples != job.sample_count => {
+            log::warn!(
+                "The live transcription received {} of {} samples; transcribing the recording",
+                live.source_samples, job.sample_count
+            );
+            None
+        }
+        Ok(live) => {
+            let waited = started.elapsed().as_secs_f64();
+            let duration_secs = job.duration_ms as f64 / 1000.0;
+            log::info!("Live transcript ready {:.0} ms after the recording was saved", waited * 1000.0);
+            Some(AsrResult {
+                text: live.text,
+                unboosted_text: None,
+                duration_secs,
+                processing_time_secs: waited,
+                rtfx: if waited > 0.0 { (duration_secs / waited) as f32 } else { 0.0 },
+            })
+        }
+        Err(error) => {
+            log::info!("No live transcript ({error}); transcribing the recording");
+            None
+        }
+    }
+}
+
 /// Let the adapter finish its overlay work, then return to Idle unless a
 /// newer recording owns the state.
 async fn settle(state: &AppState, events: &dyn PipelineEvents, generation: u64, outcome: Outcome) {
@@ -355,11 +491,8 @@ async fn settle(state: &AppState, events: &dyn PipelineEvents, generation: u64, 
     }
 }
 
-/// Run ASR with a deadline of 60 s plus half the recording's duration.
-///
-/// Fails at once while the model is loading, or while an earlier call that
-/// missed its deadline still holds the engine. A timeout cannot stop the
-/// blocking call; it sets `asr_stuck`, which that call clears when it returns.
+/// Run ASR with a deadline of 60 s plus half the recording's duration, after
+/// a wait for a speech model that loads (see `speech_model_ready`).
 /// Never changes the application state.
 pub async fn transcribe_with_deadline(
     state: &AppState,
@@ -367,19 +500,73 @@ pub async fn transcribe_with_deadline(
     vocabulary: Vec<String>,
     duration_ms: u64,
 ) -> Result<AsrResult, String> {
+    speech_model_ready(state, |_| {}).await?;
+    transcribe(state, path, vocabulary, duration_ms).await
+}
+
+/// Returns when the installed engine can transcribe.
+///
+/// While the speech model loads, or downloads before its load, this waits
+/// for at most `MODEL_LOAD_WAIT`. It calls `waiting(true)` when the wait
+/// starts and `waiting(false)` when it ends. It fails at once in three
+/// cases: an earlier call that missed its deadline still holds the engine,
+/// the load failed, or nothing loads the model.
+async fn speech_model_ready(state: &AppState, mut waiting: impl FnMut(bool)) -> Result<(), String> {
     if state.asr_stuck.load(Ordering::SeqCst) {
         return Err(ASR_STUCK_ERROR.into());
     }
-    if state.asr_initializing.load(Ordering::SeqCst) || !state.is_model_loaded.load(Ordering::SeqCst) {
-        let init_error = state.asr_init_error.lock().unwrap_or_else(|error| error.into_inner()).clone();
-        return Err(match init_error {
-            // Loading finished and failed: say why instead of "still loading".
-            Some(error) if !state.asr_initializing.load(Ordering::SeqCst) => {
-                format!("{}. Your recording was kept.", error.trim_end_matches('.'))
+    let deadline = tokio::time::Instant::now() + MODEL_LOAD_WAIT;
+    let mut waited = false;
+    let ready = loop {
+        match speech_model_status(state) {
+            Some(status) => break status,
+            None if tokio::time::Instant::now() >= deadline => break Err(MODEL_LOADING_ERROR.into()),
+            None => {
+                if !waited {
+                    waited = true;
+                    log::info!("Waiting for the speech model to load...");
+                    waiting(true);
+                }
+                tokio::time::sleep(MODEL_LOAD_POLL).await;
             }
-            _ => MODEL_LOADING_ERROR.into(),
-        });
+        }
+    };
+    if waited {
+        waiting(false);
     }
+    ready
+}
+
+/// `None` while the speech model loads. Otherwise, whether the engine can
+/// transcribe.
+fn speech_model_status(state: &AppState) -> Option<Result<(), String>> {
+    // The order of these reads matters. A load publishes its result, then
+    // clears `asr_initializing`, then releases the preparation slot. Thus a
+    // load that ends between two reads is never seen as "nothing loads".
+    let preparing = crate::commands::setup::preparing_to_load();
+    let initializing = state.asr_initializing.load(Ordering::SeqCst);
+    if !initializing && state.is_model_loaded.load(Ordering::SeqCst) {
+        return Some(Ok(()));
+    }
+    if initializing || preparing {
+        return None;
+    }
+    let init_error = state.asr_init_error.lock().unwrap_or_else(|error| error.into_inner()).clone();
+    Some(Err(match init_error {
+        // Loading finished and failed: say why.
+        Some(error) => format!("{}. Your recording was kept.", error.trim_end_matches('.')),
+        None => MODEL_NOT_LOADED_ERROR.into(),
+    }))
+}
+
+/// Run ASR on a loaded engine. A timeout cannot stop the blocking call; it
+/// sets `asr_stuck`, which that call clears when it returns.
+async fn transcribe(
+    state: &AppState,
+    path: String,
+    vocabulary: Vec<String>,
+    duration_ms: u64,
+) -> Result<AsrResult, String> {
     let (language, transcript_mode) = {
         let settings = state.settings.lock().await;
         (settings.local_language.clone(), settings.local_transcript_mode)
@@ -1805,30 +1992,278 @@ mod tests {
         }
     }
 
+    /// A recording that stops while the speech model is not ready.
+    async fn stop_without_a_ready_model(state: &AppState, events: &CollectingEvents) {
+        state.is_model_loaded.store(false, Ordering::SeqCst);
+        begin(state, events).unwrap();
+        assert!(stop(state, events).await);
+        assert_eq!(state.get_state(), AppStateEnum::Idle);
+    }
+
+    /// The one transcription failure, which kept its audio. Removes the audio.
+    fn kept_recording_failure(events: &CollectingEvents) -> String {
+        let failure = events.failures_of(FailureKind::Transcription).remove(0);
+        let audio = failure.audio_path.expect("the recording is kept");
+        assert!(std::path::Path::new(&audio).is_file());
+        std::fs::remove_file(&audio).unwrap();
+        failure.error
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial]
+    async fn a_dictation_that_stops_during_the_model_load_waits_and_is_delivered() {
+        let paste = Arc::new(MockPasteBackend::new());
+        let state = test_state(MockAudioCapture::sine_wave(),
+            MockAsrEngine::with_text("Said while the model loaded."), None, Box::new(SharedMockPaste(paste.clone())));
+        state.asr_initializing.store(true, Ordering::SeqCst);
+        let events = CollectingEvents::new();
+        let load = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            // Nothing was delivered or reported while the model loaded.
+            assert_eq!(state.get_state(), AppStateEnum::Transcribing);
+            assert_eq!(*events.model_loading.lock().unwrap(), vec![true]);
+            assert!(events.failures.lock().unwrap().is_empty());
+            assert!(paste.pasted_texts.lock().unwrap().is_empty());
+            // The load ends as `load_prepared` ends it.
+            state.is_model_loaded.store(true, Ordering::SeqCst);
+            state.asr_initializing.store(false, Ordering::SeqCst);
+        };
+        tokio::join!(stop_without_a_ready_model(&state, &events), load);
+
+        assert!(events.failures.lock().unwrap().is_empty());
+        assert_eq!(paste.pasted_texts.lock().unwrap()[0].text, "Said while the model loaded.");
+        assert_eq!(*events.model_loading.lock().unwrap(), vec![true, false]);
+        assert_eq!(*events.saved.lock().unwrap(), vec![true]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial]
+    async fn a_dictation_keeps_its_audio_when_the_awaited_model_load_fails_or_never_ends() {
+        // The load fails after 30 s: the dictation reports why.
+        let paste = Arc::new(MockPasteBackend::new());
+        let state = test_state(MockAudioCapture::sine_wave(),
+            MockAsrEngine::with_text("not transcribed"), None, Box::new(SharedMockPaste(paste.clone())));
+        state.asr_initializing.store(true, Ordering::SeqCst);
+        let events = CollectingEvents::new();
+        let load = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            *state.asr_init_error.lock().unwrap() = Some("Speech model files are damaged.".into());
+            state.asr_initializing.store(false, Ordering::SeqCst);
+        };
+        tokio::join!(stop_without_a_ready_model(&state, &events), load);
+        assert_eq!(kept_recording_failure(&events), "Speech model files are damaged. Your recording was kept.");
+        assert_eq!(*events.model_loading.lock().unwrap(), vec![true, false]);
+
+        // The load never ends: the wait has a limit.
+        let state = test_state(MockAudioCapture::sine_wave(),
+            MockAsrEngine::with_text("not transcribed"), None, Box::new(SharedMockPaste(paste.clone())));
+        state.asr_initializing.store(true, Ordering::SeqCst);
+        let events = CollectingEvents::new();
+        let started = tokio::time::Instant::now();
+        stop_without_a_ready_model(&state, &events).await;
+        assert!(started.elapsed() >= MODEL_LOAD_WAIT);
+        assert!(started.elapsed() < MODEL_LOAD_WAIT + Duration::from_secs(5));
+        assert_eq!(kept_recording_failure(&events), MODEL_LOADING_ERROR);
+        assert_eq!(*events.model_loading.lock().unwrap(), vec![true, false]);
+        assert!(paste.pasted_texts.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     #[serial_test::serial]
-    async fn transcription_waits_for_the_speech_model() {
+    async fn a_dictation_fails_at_once_when_nothing_loads_the_speech_model() {
         for (init_error, expected) in [
-            (None, MODEL_LOADING_ERROR.to_string()),
-            // A load that failed reports why, instead of "still loading" forever.
+            (None, MODEL_NOT_LOADED_ERROR.to_string()),
+            // A load that failed reports why.
             (Some("Speech model files are damaged."), "Speech model files are damaged. Your recording was kept.".to_string()),
         ] {
             let paste = Arc::new(MockPasteBackend::new());
             let state = test_state(MockAudioCapture::sine_wave(),
                 MockAsrEngine::with_text("not yet"), None, Box::new(SharedMockPaste(paste.clone())));
-            state.is_model_loaded.store(false, Ordering::SeqCst);
             *state.asr_init_error.lock().unwrap() = init_error.map(str::to_string);
             let events = CollectingEvents::new();
-            begin(&state, &events).unwrap();
-            assert!(stop(&state, &events).await);
-            let failure = events.failures_of(FailureKind::Transcription).remove(0);
-            assert_eq!(failure.error, expected);
-            let audio = failure.audio_path.expect("the recording is kept");
-            assert!(std::path::Path::new(&audio).is_file());
+            stop_without_a_ready_model(&state, &events).await;
+            assert_eq!(kept_recording_failure(&events), expected);
+            assert!(events.model_loading.lock().unwrap().is_empty(), "nothing to wait for");
             assert!(paste.pasted_texts.lock().unwrap().is_empty());
-            assert_eq!(state.get_state(), AppStateEnum::Idle);
-            std::fs::remove_file(&audio).unwrap();
         }
+    }
+
+    // --- Live transcription ---
+
+    fn live_state(asr: MockAsrEngine, audio: MockAudioCapture) -> (AppState, Arc<MockPasteBackend>) {
+        let paste = Arc::new(MockPasteBackend::new());
+        (test_state(audio, asr, None, Box::new(SharedMockPaste(paste.clone()))), paste)
+    }
+
+    /// Whether a live task of `state` still runs: its context holds the engine.
+    async fn live_task_runs(state: &AppState) -> bool {
+        // A task that lost its handle ends when the runtime polls it.
+        for _ in 0..50 {
+            if Arc::strong_count(&state.asr_engine) == 1 {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        true
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_transcript_is_delivered_without_a_transcription_of_the_file() {
+        let (state, paste) = live_state(
+            MockAsrEngine::with_live("the file was transcribed", Ok("said while recording"), true),
+            MockAudioCapture::sine_wave(),
+        );
+        let events = CollectingEvents::new();
+        let generation = begin(&state, &events).unwrap();
+        assert!(state.live.lock().unwrap().is_some());
+        assert!(stop(&state, &events).await);
+
+        assert_eq!(paste.last_pasted().expect("pasted").text, "said while recording");
+        let saved = events.transcriptions.lock().unwrap()[0].clone();
+        assert_eq!((saved.text.as_str(), saved.duration_ms), ("said while recording", 1000));
+        assert_eq!(
+            events.live_updates.lock().unwrap().last(),
+            Some(&(generation, LiveUpdate { stable: "said while recording".into(), volatile: String::new() })),
+            "the caption ends with the settled text"
+        );
+        assert!(events.model_loading.lock().unwrap().is_empty());
+        assert!(state.live.lock().unwrap().is_none());
+        assert_eq!(state.get_state(), AppStateEnum::Idle);
+
+        // A cancelled recording keeps its live transcript in History and pastes nothing.
+        begin(&state, &events).unwrap();
+        assert!(cancel_and_complete(&state, &events).await);
+        let cancelled = events.transcriptions.lock().unwrap()[1].clone();
+        assert!(cancelled.cancelled);
+        assert_eq!(cancelled.text, "said while recording");
+        assert_eq!(paste.pasted_texts.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_file_is_transcribed_when_the_live_transcript_cannot_be_used() {
+        let second = 48_000;
+        let cases: [(&str, MockAsrEngine, MockAudioCapture); 4] = [
+            ("a preview only", MockAsrEngine::with_live("from the file", Ok("a preview"), false), MockAudioCapture::sine_wave()),
+            ("a failed live pass", MockAsrEngine::with_live("from the file", Err("the model failed"), true), MockAudioCapture::sine_wave()),
+            ("an engine without live transcription", MockAsrEngine::with_text("from the file"), MockAudioCapture::sine_wave()),
+            // One buffer with more audio than the tap holds: the live task did not get all of it.
+            ("audio that the live task missed", MockAsrEngine::with_live("from the file", Ok("a part"), true),
+                MockAudioCapture::new(low_level_noise(10 * second + 1), second as u32)),
+        ];
+        for (case, asr, audio) in cases {
+            let (state, paste) = live_state(asr, audio);
+            let events = CollectingEvents::new();
+            begin(&state, &events).unwrap();
+            assert!(stop(&state, &events).await, "{case}");
+            assert_eq!(paste.last_pasted().expect(case).text, "from the file", "{case}");
+            assert!(events.failures.lock().unwrap().is_empty(), "{case}");
+        }
+
+        // The language changed during the recording: the file path uses the new one.
+        let (state, paste) = live_state(
+            MockAsrEngine::with_live("from the file", Ok("in the old language"), true),
+            MockAudioCapture::sine_wave(),
+        );
+        let events = CollectingEvents::new();
+        begin(&state, &events).unwrap();
+        state.settings.lock().await.local_language = "de".into();
+        assert!(stop(&state, &events).await);
+        assert_eq!(paste.last_pasted().unwrap().text, "from the file");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn no_live_transcription_starts_when_the_setting_is_off_or_the_model_is_not_ready() {
+        let (state, paste) = live_state(
+            MockAsrEngine::with_live("from the file", Ok("said while recording"), true),
+            MockAudioCapture::sine_wave(),
+        );
+        let events = CollectingEvents::new();
+        state.apply_runtime_preferences(&Settings { live_transcript: false, ..Default::default() });
+        begin(&state, &events).unwrap();
+        assert!(state.live.lock().unwrap().is_none());
+        assert!(state.tapped_audio.lock().unwrap().is_none(), "capture opens no tap");
+        assert!(stop(&state, &events).await);
+        assert_eq!(paste.last_pasted().unwrap().text, "from the file");
+        assert!(events.live_updates.lock().unwrap().is_empty());
+
+        // A model that loads cannot follow the recording: the stop waits for it.
+        state.apply_runtime_preferences(&Settings::default());
+        state.is_model_loaded.store(false, Ordering::SeqCst);
+        begin(&state, &events).unwrap();
+        assert!(state.live.lock().unwrap().is_none());
+        assert!(state.tapped_audio.lock().unwrap().is_none(), "the tap is dropped, not kept");
+        state.is_model_loaded.store(true, Ordering::SeqCst);
+        assert!(stop(&state, &events).await);
+        assert_eq!(paste.last_pasted().unwrap().text, "from the file");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial]
+    async fn a_live_transcription_that_does_not_end_gives_way_to_the_file() {
+        let (state, paste) = live_state(MockAsrEngine::with_stalled_live("from the file"), MockAudioCapture::sine_wave());
+        let events = CollectingEvents::new();
+        begin(&state, &events).unwrap();
+        assert!(live_task_runs(&state).await);
+        let stopped = tokio::time::Instant::now();
+        assert!(stop(&state, &events).await);
+        assert!(stopped.elapsed() >= LIVE_FINISH_WAIT);
+        assert_eq!(paste.last_pasted().unwrap().text, "from the file");
+        assert!(!live_task_runs(&state).await, "the task is stopped");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_live_transcription_stops_at_a_cloud_cancel_a_new_engine_and_a_new_recording() {
+        let (state, paste) = live_state(MockAsrEngine::with_stalled_live("sent after the cancel"), MockAudioCapture::sine_wave());
+        state.cloud_speech.store(true, Ordering::SeqCst);
+        let events = CollectingEvents::new();
+
+        // Cancel with a cloud engine: the request ends before the recording is finalized.
+        begin(&state, &events).unwrap();
+        assert!(live_task_runs(&state).await);
+        let job = cancel(&state, &events).await.expect("a cancelled recording");
+        assert!(job.live.is_none());
+        assert!(!live_task_runs(&state).await, "no more audio goes to the service");
+        complete(&state, &events, job).await;
+        assert_eq!(events.transcriptions.lock().unwrap()[0].text, "");
+        assert!(paste.pasted_texts.lock().unwrap().is_empty());
+
+        // The setting is turned off during a recording.
+        begin(&state, &events).unwrap();
+        assert!(live_task_runs(&state).await);
+        state.apply_runtime_preferences(&Settings { live_transcript: false, ..Default::default() });
+        assert!(state.live.lock().unwrap().is_none());
+        assert!(!live_task_runs(&state).await, "off ends the request in progress");
+        assert!(cancel_and_complete(&state, &events).await);
+        state.apply_runtime_preferences(&Settings::default());
+
+        // Another engine is installed during a recording.
+        begin(&state, &events).unwrap();
+        assert!(live_task_runs(&state).await);
+        crate::commands::speech::install_engine(&state).await;
+        assert!(state.live.lock().unwrap().is_none());
+        assert!(!live_task_runs(&state).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_recording_that_ended_before_its_live_transcription_started_gets_none() {
+        let (state, _) = live_state(MockAsrEngine::with_stalled_live("from the file"), MockAudioCapture::sine_wave());
+        state.cloud_speech.store(true, Ordering::SeqCst);
+        let events = CollectingEvents::new();
+        let generation = begin(&state, &events).unwrap();
+        // A cancel claims the recording between the microphone start and `start_live`.
+        let job = cancel(&state, &events).await.expect("a cancelled recording");
+        assert!(!live_task_runs(&state).await);
+        let (_tap, outlet) = crate::audio::recovery::audio_tap();
+        *state.tapped_audio.lock().unwrap() = Some(outlet.at_rate(48_000));
+        start_live(&state, &events, generation);
+        assert!(state.live.lock().unwrap().is_none(), "no request starts for a cancelled recording");
+        assert!(!live_task_runs(&state).await);
+        drop(job);
     }
 
     // --- Test 7: LLM cleanup failure falls back to raw text ---

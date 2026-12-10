@@ -71,7 +71,7 @@ pub trait AudioCaptureBackend: Send {
     ///
     /// - `sender`: channel to send PCM chunks (mono f32) to the consumer.
     /// - `is_recording`: shared flag; the backend should stop sending when false.
-    /// - `level_callback`: called with RMS level (~30 Hz) for waveform UI.
+    /// - `level_callback`: called with the RMS level 30 times for each second of audio, for the waveform UI.
     fn start(
         &mut self,
         sender: SyncSender<Vec<f32>>,
@@ -168,8 +168,15 @@ pub(crate) fn start_recording_capture_with_errors(
     let mut capture = state.audio_capture.lock().unwrap_or_else(|error| error.into_inner());
     capture.set_input_device(state.input_device.lock().unwrap_or_else(|error| error.into_inner()).clone());
     let path = super::recovery::recordings_dir()?.join(format!("sotto_{}.wav", uuid::Uuid::new_v4()));
+    // The feed of a live transcription; `pipeline::start` takes its outlet.
+    let (tap, outlet) = if state.live_transcript.load(Ordering::SeqCst) {
+        let (tap, outlet) = super::recovery::audio_tap();
+        (Some(tap), Some(outlet))
+    } else {
+        (None, None)
+    };
     let (writer, sender, rate_sender) =
-        super::recovery::RecordingWriter::start(path.clone(), on_error.clone(), capture.is_live_device())?;
+        super::recovery::RecordingWriter::start(path.clone(), on_error.clone(), capture.is_live_device(), tap)?;
     capture.set_queue_gauge(writer.queue_gauge());
     *state.recording_audio_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     let recording = Arc::new(AtomicBool::new(true));
@@ -186,6 +193,8 @@ pub(crate) fn start_recording_capture_with_errors(
                 return Err("Recording storage worker stopped during microphone startup".into());
             }
             *state.recording_writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer);
+            *state.tapped_audio.lock().unwrap_or_else(|e| e.into_inner()) =
+                outlet.map(|outlet| outlet.at_rate(capture.sample_rate()));
             state
                 .target_pid
                 .store(state.paste_backend.get_frontmost_pid(), Ordering::SeqCst);
@@ -335,10 +344,7 @@ impl AudioCaptureBackend for AudioCapture {
             callback_error.lock().unwrap_or_else(|e| e.into_inner())(error);
         };
 
-        // Level metering: accumulate ~33ms of samples, then emit RMS
-        let level_window = sample_rate as usize / 30; // ~1600 samples at 48kHz
-        let mut level_buffer = Vec::with_capacity(level_window);
-        let mut level_emit_count: u64 = 0;
+        let mut level_meter = LevelMeter::new(sample_rate);
 
         // Pre-allocate mono buffer outside the callback to avoid heap
         // allocations on the real-time audio thread (only used when channels > 1).
@@ -371,19 +377,7 @@ impl AudioCaptureBackend for AudioCapture {
                         send_error(error);
                     }
 
-                    // Calculate audio level for waveform visualization
-                    level_buffer.extend_from_slice(mono);
-                    if level_buffer.len() >= level_window {
-                        let rms = calculate_rms(&level_buffer);
-                        level_callback(rms);
-                        level_buffer.clear();
-
-                        level_emit_count += 1;
-                        if level_emit_count % 30 == 1 {
-                            // Log every ~1 second to verify levels are flowing
-                            log::debug!("Audio level: {:.4} (emit #{})", rms, level_emit_count);
-                        }
-                    }
+                    level_meter.push(mono, &level_callback);
                 },
                 move |err| {
                     log::error!("Audio capture error: {}", err);
@@ -431,12 +425,38 @@ impl AudioCaptureBackend for AudioCapture {
     }
 }
 
-pub(crate) fn calculate_rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
+/// Input levels for the overlay waveform.
+const LEVELS_PER_SECOND: usize = 30;
+
+/// Turns captured samples into one RMS level for each 1/30 s of audio, for
+/// every size of device buffer. A device that delivers large buffers gives
+/// several levels in one call; one that delivers small buffers gives a level
+/// after several calls. It holds two sums, so the audio thread allocates nothing.
+struct LevelMeter {
+    window: usize,
+    count: usize,
+    sum_of_squares: f32,
+}
+
+impl LevelMeter {
+    fn new(sample_rate: u32) -> Self {
+        Self { window: (sample_rate as usize / LEVELS_PER_SECOND).max(1), count: 0, sum_of_squares: 0.0 }
     }
-    let sum: f32 = samples.iter().map(|s| s * s).sum();
-    (sum / samples.len() as f32).sqrt().min(1.0)
+
+    fn push(&mut self, samples: &[f32], emit: impl Fn(f32)) {
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at((self.window - self.count).min(rest.len()));
+            self.sum_of_squares += now.iter().map(|sample| sample * sample).sum::<f32>();
+            self.count += now.len();
+            rest = later;
+            if self.count == self.window {
+                emit((self.sum_of_squares / self.window as f32).sqrt().min(1.0));
+                self.count = 0;
+                self.sum_of_squares = 0.0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -815,37 +835,34 @@ mod tests {
     }
 
     #[test]
-    fn rms_empty_returns_zero() {
-        assert_eq!(calculate_rms(&[]), 0.0);
+    fn level_meter_gives_one_level_per_thirtieth_of_a_second_for_every_buffer_size() {
+        // One second at 48 kHz: 0.5 for the first half, then silence.
+        let second: Vec<f32> = (0..48_000).map(|index| if index < 24_000 { 0.5 } else { 0.0 }).collect();
+        for buffer in [128, 512, 1_600, 4_096, 48_000] {
+            let levels = std::cell::RefCell::new(Vec::new());
+            let mut meter = LevelMeter::new(48_000);
+            for samples in second.chunks(buffer) {
+                meter.push(samples, |level| levels.borrow_mut().push(level));
+            }
+            let levels = levels.into_inner();
+            assert_eq!(levels.len(), 30, "buffer of {buffer} samples");
+            assert!(levels[..15].iter().all(|level| (level - 0.5).abs() < 1e-6), "buffer of {buffer} samples");
+            assert!(levels[15..].iter().all(|level| *level == 0.0), "buffer of {buffer} samples");
+        }
     }
 
     #[test]
-    fn rms_all_zeros_returns_zero() {
-        assert_eq!(calculate_rms(&[0.0, 0.0, 0.0, 0.0]), 0.0);
-    }
-
-    #[test]
-    fn rms_known_value() {
-        let rms = calculate_rms(&[1.0, -1.0, 1.0, -1.0]);
-        assert!((rms - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn rms_known_value_half() {
-        let rms = calculate_rms(&[0.5, -0.5]);
-        assert!((rms - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn rms_single_sample() {
-        let rms = calculate_rms(&[0.3]);
-        assert!((rms - 0.3).abs() < 1e-6);
-    }
-
-    #[test]
-    fn rms_clamps_to_one() {
-        let rms = calculate_rms(&[5.0, 5.0, 5.0]);
-        assert_eq!(rms, 1.0);
+    fn level_meter_reports_rms_and_never_more_than_one() {
+        let levels = std::cell::RefCell::new(Vec::new());
+        let mut meter = LevelMeter::new(120);
+        meter.push(&[1.0, -1.0, 0.0, 0.0], |level| levels.borrow_mut().push(level));
+        meter.push(&[5.0; 4], |level| levels.borrow_mut().push(level));
+        // Three samples are not a level yet.
+        meter.push(&[0.3; 3], |level| levels.borrow_mut().push(level));
+        let levels = levels.into_inner();
+        assert_eq!(levels.len(), 2);
+        assert!((levels[0] - 0.5_f32.sqrt()).abs() < 1e-6);
+        assert_eq!(levels[1], 1.0);
     }
 
 }

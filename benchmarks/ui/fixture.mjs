@@ -10,7 +10,7 @@ export function installFixture({ historyCount = 0, dictionaryCount = 0, label = 
     cancel_shortcut: 'Escape', open_settings_shortcut: 'CommandOrControl+Shift+Comma',
     show_overlay: true, auto_paste: true, restore_clipboard: true, restore_focus_before_paste: true,
     launch_at_login: false, llm_cleanup_enabled: false, auto_check_updates: true, vocabulary: [],
-    input_device: null, sound_cues: false, history_retention_days: 0, audio_retention_days: 0,
+    input_device: null, sound_cues: false, live_transcript: true, history_retention_days: 0, audio_retention_days: 0,
     dictionary: Array.from({ length: dictionaryCount }, (_, index) => ({
       heard: `Misspelled ${index}`, replacement: `Preferred ${index}`,
     })),
@@ -24,7 +24,7 @@ export function installFixture({ historyCount = 0, dictionaryCount = 0, label = 
   }));
   window.__uiBench = { ipc: [], unknownCommands: [], errors: [], longTasksMs: [], raf: 0, draw: 0 };
   const metrics = window.__uiBench;
-  let overlay = { revision: 0, generation: 0, state: 'Idle', started_at_ms: null, error: null };
+  let overlay = { revision: 0, generation: 0, state: 'Idle', started_at_ms: null, loading_model: false, caption_below: false, error: null };
   window.addEventListener('error', (event) => metrics.errors.push(event.message));
   window.addEventListener('unhandledrejection', (event) => metrics.errors.push(String(event.reason)));
   window.__emit = (event, payload) => {

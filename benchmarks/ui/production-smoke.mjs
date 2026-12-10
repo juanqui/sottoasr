@@ -116,18 +116,18 @@ try {
   await history.screenshot({path:path.join(output,'history-suggestion.png')});
   report.checks.push('separate provenance/suggestion diffs, preserved ordinary Copy, explicit suggestion Copy and truthful clipboard errors');
 
-  const overlay=await newPage('overlay',{label:'overlay'});await overlay.setViewportSize({width:300,height:110});
+  const overlay=await newPage('overlay',{label:'overlay'});await overlay.setViewportSize({width:300,height:190});
   await overlay.waitForFunction(()=>window.__uiBench.ipc.some((entry)=>entry.command==='get_overlay_snapshot'));
-  await overlay.evaluate(()=>window.__emit('overlay-state',{revision:1,generation:1,state:'Idle',started_at_ms:null,error:{event:'transcription-error',payload:{generation:1,error:'Synthetic failure: retained audio is available.',audio_path:'/tmp/sotto_00000000-0000-0000-0000-000000000000.wav'}}}));
+  await overlay.evaluate(()=>window.__emit('overlay-state',{revision:1,generation:1,state:'Idle',started_at_ms:null,loading_model:false,caption_below:false,error:{event:'transcription-error',payload:{generation:1,error:'Synthetic failure: retained audio is available.',audio_path:'/tmp/sotto_00000000-0000-0000-0000-000000000000.wav'}}}));
   await overlay.getByRole('button',{name:'Show audio',exact:true}).waitFor();
   await overlay.waitForFunction(()=>getComputedStyle(document.querySelector('.pill-container')).opacity==='1');
   assert.equal(await overlay.evaluate(()=>document.documentElement.scrollHeight>innerHeight),false);
   await overlay.screenshot({path:path.join(output,'overlay-error.png')});
   await overlay.emulateMedia({reducedMotion:'reduce'});
-  await overlay.evaluate(()=>window.__emit('overlay-state',{revision:2,generation:2,state:'Recording',started_at_ms:Date.now()-12_000,error:null}));
+  await overlay.evaluate(()=>window.__emit('overlay-state',{revision:2,generation:2,state:'Recording',started_at_ms:Date.now()-12_000,loading_model:false,caption_below:false,error:null}));
   await overlay.getByText('0:12',{exact:true}).waitFor();
   assert.equal(await overlay.locator('.recording-dot').evaluate((element)=>getComputedStyle(element).animationName),'none');
-  report.checks.push('generation snapshot error,300×110 layout, reduced motion and recovered elapsed time');
+  report.checks.push('generation snapshot error,300×190 layout, reduced motion and recovered elapsed time');
 
   for(const {name,page} of pages){
     const result=await page.evaluate(()=>({errors:window.__uiBench.errors,unknownCommands:window.__uiBench.unknownCommands,violations:window.__flow.violations}));

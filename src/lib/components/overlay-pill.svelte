@@ -5,11 +5,12 @@
   import { fade } from 'svelte/transition';
   import Waveform from './waveform.svelte';
   import RecordingTimer from './recording-timer.svelte';
+  import LiveCaption from './live-caption.svelte';
   import {
     cancelRecording, dismissOverlayError, getOverlaySnapshot, openTranscriptionHistory,
     overlayStartDrag, revealRecordingAudio, stopRecording,
   } from '../utils/tauri';
-  import type { DictationError, HotkeyBusy, LlmCleanupStatus, OverlaySnapshot } from '../utils/tauri';
+  import type { DictationError, HotkeyBusy, LiveTranscriptUpdate, LlmCleanupStatus, OverlaySnapshot } from '../utils/tauri';
   const reducedMotion = new MediaQuery('(prefers-reduced-motion: reduce)');
 
   async function handleStop() {
@@ -51,6 +52,8 @@
   // triggering the RecordingTimer's $effect to capture the correct start time.
   let isRecording = $state(false);
   let isTranscribing = $state(false);
+  // A dictation that stops while the speech model loads waits for the model.
+  let isLoadingModel = $state(false);
   let isCleaningUp = $state(false);
   let isPasting = $state(false);
   let showSlowMessage = $state(false);
@@ -123,6 +126,20 @@
   let failure = $state<(DictationError & { kind: FailureKind }) | null>(null);
   let errorCard = $state<HTMLDivElement>();
   let isActive = $derived(isRecording || isTranscribing || isCleaningUp || isPasting || failure !== null);
+  const inDictation = $derived(isRecording || isTranscribing || isCleaningUp || isPasting);
+
+  // The words of the current dictation, from the `live-transcript` events.
+  // The caption goes below the pill when the window has no room above it.
+  let captionStable = $state('');
+  let captionVolatile = $state('');
+  let captionBelow = $state(false);
+  const showCaption = $derived(failure === null && inDictation && (captionStable !== '' || captionVolatile !== ''));
+
+  function clearCaption() {
+    captionStable = '';
+    captionVolatile = '';
+  }
+
   const canDismissFailure = $derived(!isRecording && !isTranscribing && !isCleaningUp && !isPasting);
   let recordingGeneration: number | null = null;
   let overlayRevision = -1;
@@ -133,6 +150,7 @@
   function receiveFailure(kind: FailureKind, payload: DictationError) {
     if (payload.generation !== undefined && recordingGeneration !== null && payload.generation !== recordingGeneration) return;
     failure = { ...payload, kind };
+    clearCaption();
     errorAction = '';
     if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer = null; }
     clearWarning();
@@ -172,7 +190,9 @@
     const newRecording = snapshot.state === 'Recording' &&
       (recordingGeneration !== snapshot.generation || !isRecording);
     recordingGeneration = snapshot.generation;
+    captionBelow = snapshot.caption_below;
     isPasting = snapshot.state === 'Pasting';
+    isLoadingModel = snapshot.state === 'Transcribing' && snapshot.loading_model;
 
     if (snapshot.error) {
       const kinds: Record<string, FailureKind> = {
@@ -186,7 +206,7 @@
       isRecording = true; isTranscribing = false; isCleaningUp = false;
       startTime = snapshot.started_at_ms ?? Date.now();
       if (newRecording) {
-        showSlowMessage = false; cleanupStatus = null;
+        showSlowMessage = false; cleanupStatus = null; clearCaption();
         if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer = null; }
         audioLevel = 0; audioSequence = 0; waveformRef?.reset(); clearWarning(); clearBusy();
         if (Date.now() - startTime >= MAX_DURATION_MS - 60_000) startCountdown();
@@ -204,6 +224,7 @@
       showSlowMessage = false;
       if (cleanupTimer) { clearTimeout(cleanupTimer); cleanupTimer = null; }
       clearWarning();
+      if (snapshot.state === 'Idle') clearCaption();
     }
   }
 
@@ -272,6 +293,14 @@
 
     scope.listen<HotkeyBusy>('hotkey-busy', () => noteBusy());
 
+    // An event of another recording is late or early, and is not shown.
+    scope.listen<LiveTranscriptUpdate>('live-transcript', (event) => {
+      const { generation, stable, volatile } = event.payload;
+      if (generation !== recordingGeneration || !inDictation || failure) return;
+      captionStable = stable;
+      captionVolatile = volatile;
+    });
+
     return () => {
       disposed = true;
       scope.dispose();
@@ -283,7 +312,13 @@
   });
 </script>
 
-<div class="pill-container" class:visible={isActive}>
+{#snippet caption()}
+  <LiveCaption stable={captionStable} volatile={captionVolatile} listening={isRecording} onmousedown={handlePillMouseDown} />
+{/snippet}
+
+<!-- The window has 80 px more than the 110 px region of the pill, above that region or below it. -->
+<div class="pill-container" class:visible={isActive} class:caption-below={captionBelow}>
+  <div class="pill-region">
   {#if failure}
     <div bind:this={errorCard} class="error-card" role="alert">
       <strong>{failureTitle}</strong>
@@ -304,6 +339,7 @@
       <span class="warning-text">Recording stops in {countdownDisplay}</span>
     </div>
   {/if}
+  {#if showCaption && !captionBelow}{@render caption()}{/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="pill"
@@ -345,7 +381,7 @@
         {/if}
       </div>
     {:else if isTranscribing || isPasting}
-      <div class="status-label"><span class="status-text">{isPasting ? 'Pasting...' : 'Transcribing...'}</span></div>
+      <div class="status-label"><span class="status-text">{isPasting ? 'Pasting...' : isLoadingModel ? 'Loading speech model...' : 'Transcribing...'}</span></div>
     {:else}
       <!-- Waveform bars -->
       <div class="waveform-area">
@@ -381,6 +417,10 @@
     {/if}
   </div>
   {/if}
+  </div>
+  {#if captionBelow}
+    <div class="caption-region">{#if showCaption}{@render caption()}{/if}</div>
+  {/if}
 </div>
 
 <style>
@@ -395,21 +435,51 @@
   .pill-container {
     display: flex;
     flex-direction: column;
-    justify-content: flex-end;
-    align-items: center;
     width: 100%;
     height: 100%;
-    gap: 8px;
-    padding-bottom: 4px;
     box-sizing: border-box;
     opacity: 0;
     transform: translateY(8px) scale(0.95);
+    /* The middle of the 110 px region of the pill. */
+    transform-origin: 50% calc(100% - 55px);
     transition: opacity 0.2s ease-out, transform 0.2s ease-out;
   }
 
   .pill-container.visible {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+
+  .pill-container.caption-below {
+    transform-origin: 50% 55px;
+  }
+
+  /* The pill is 4 px above the bottom edge of this region. Above it: the
+     caption (when it is above), then the banners. */
+  .pill-region {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding-bottom: 4px;
+  }
+
+  .caption-below .pill-region {
+    flex: none;
+    height: 110px;
+  }
+
+  /* Below the pill: 4 px of the pill region and 4 px here make the 8 px gap. */
+  .caption-region {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-top: 4px;
   }
 
   .error-card { width:300px; box-sizing:border-box; padding:9px 12px; border:1px solid #f8717180; border-radius:14px; background:rgba(28,24,24,.98); color:#f0f0f0; font-family:var(--sans); }

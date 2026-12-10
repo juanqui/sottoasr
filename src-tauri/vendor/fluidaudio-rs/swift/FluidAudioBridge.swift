@@ -52,12 +52,48 @@ private final class VocabularyModels {
     }
 }
 
+/// The live transcription of one recording. It decodes the windows that the
+/// batch path decodes for the same audio, one at a time while the audio arrives.
+private struct LiveSession {
+    /// A decode with another number belongs to an earlier recording, or to
+    /// a model that is no longer loaded, and is refused.
+    let id: Int
+    let language: CohereAsrConfig.Language?
+    let mode: CohereAsrConfig.TranscriptMode
+    /// Cohere's 35 s sliding window: the token lists of adjacent windows are
+    /// merged on their overlap. Otherwise the windows are separate chunks.
+    let sliding: Bool
+    /// The merged tokens of the windows that are complete.
+    var committed: [Int] = []
+    /// Previews of the open window. A preview decodes only the newest part
+    /// of the window, so its cost does not grow with the window:
+    /// `previewBase` holds the merged tokens of the parts before
+    /// `previewOffset`, and `previewLast` the tokens of the part from there.
+    var previewBase: [Int] = []
+    var previewLast: [Int] = []
+    var previewOffset = 0
+}
+
+/// `nil` selects language detection.
+private func cohereLanguage(_ language: String?) -> CohereAsrConfig.Language? {
+    guard let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+          !raw.isEmpty, raw != "auto"
+    else { return nil }
+    return CohereAsrConfig.Language(rawValue: raw)
+}
+
+private func cohereMode(_ transcriptMode: String?) -> CohereAsrConfig.TranscriptMode {
+    transcriptMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "clean" ? .clean : .verbatim
+}
+
 // Rust exclusively owns this handle and waits for each async operation before
 // making another call. Swift actors own all model and decoder work.
 private final class AsrBridge {
     var manager: AsrManager?
     var cohereModels: CoherePipeline.LoadedModels?
     private var coherePipeline: CoherePipeline?
+    private var live: LiveSession?
+    private var liveSessions = 0
     var vocabulary: VocabularyModels? {
         didSet { cachedRescorer = nil }
     }
@@ -79,6 +115,8 @@ private final class AsrBridge {
             // Release any previously loaded model first so peak RAM stays ~1 model.
             self.manager = nil
             self.cohereModels = nil
+            // A live transcription belongs to the model that started it.
+            self.live = nil
             switch try await AsrCache.load(at: directory) {
             case .cohere(let models):
                 self.unloadVocabulary()
@@ -107,29 +145,13 @@ private final class AsrBridge {
                 let duration = Double(file.length) / file.processingFormat.sampleRate
                 let samples = try AudioConverter().resampleAudioFile(url)
 
-                let cohereLanguage: CohereAsrConfig.Language?
-                if let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                   !raw.isEmpty, raw != "auto"
-                {
-                    cohereLanguage = CohereAsrConfig.Language(rawValue: raw)
-                } else {
-                    cohereLanguage = nil
-                }
-
-                let mode: CohereAsrConfig.TranscriptMode
-                if transcriptMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "clean" {
-                    mode = .clean
-                } else {
-                    mode = .verbatim
-                }
-
                 let pipeline = self.coherePipeline ?? CoherePipeline()
                 self.coherePipeline = pipeline
                 let result = try await pipeline.transcribeLong(
                     audio: samples,
                     models: cohereModels,
-                    language: cohereLanguage,
-                    transcriptMode: mode
+                    language: cohereLanguage(language),
+                    transcriptMode: cohereMode(transcriptMode)
                 )
                 return (result.text, duration, result.totalSeconds, "[]")
             }
@@ -219,6 +241,135 @@ private final class AsrBridge {
                 }
             }
             return (result.text, duration, result.processingTime, candidates)
+        }
+    }
+
+    /// The text of a whole recording that the caller made 16 kHz mono. The
+    /// caller resamples the file as it resamples the audio of a live
+    /// transcription, so that both give the model the same samples.
+    func transcribe(samples: [Float], language: String?, transcriptMode: String?) throws -> String {
+        if let cohereModels = self.cohereModels {
+            return try waitForAsync {
+                let pipeline = self.coherePipeline ?? CoherePipeline()
+                self.coherePipeline = pipeline
+                return try await pipeline.transcribeLong(
+                    audio: samples,
+                    models: cohereModels,
+                    language: cohereLanguage(language),
+                    transcriptMode: cohereMode(transcriptMode)
+                ).text
+            }
+        }
+        guard let manager else {
+            throw NSError(domain: "SottoASR", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "ASR has not been initialized"])
+        }
+        return try waitForAsync {
+            var state = try TdtDecoderState()
+            return try await manager.transcribe(samples, decoderState: &state).text
+        }
+    }
+
+    /// Starts the live transcription of a recording and returns, as JSON, its
+    /// session number and how the caller cuts the audio into windows. The
+    /// numbers are the ones the batch path uses, so both paths decode the
+    /// same windows.
+    func liveBegin(language: String?, transcriptMode: String?) throws -> String {
+        let rate = CohereAsrConfig.sampleRate
+        liveSessions += 1
+        var plan: [String: Any]
+        if cohereModels != nil {
+            let language = cohereLanguage(language)
+            let sliding = !(language?.writesWithoutSpaces ?? false)
+            live = LiveSession(id: liveSessions, language: language, mode: cohereMode(transcriptMode), sliding: sliding)
+            let window = Int(CohereAsrConfig.maxAudioSeconds) * rate
+            plan = sliding
+                ? ["kind": "sliding", "window": window, "hop": Int(CohereAsrConfig.chunkHopSeconds) * rate]
+                : [
+                    "kind": "chunks", "single": window,
+                    "max": Int(CohereAsrConfig.pauseChunkSeconds * Float(rate)),
+                    "search": Int(CohereAsrConfig.pauseSearchSeconds * Float(rate)),
+                    "separator": "", "authoritative": true,
+                ]
+        } else if manager != nil {
+            live = LiveSession(id: liveSessions, language: nil, mode: .verbatim, sliding: false)
+            // One encoder window of the Parakeet models holds 15 s. The batch
+            // path cuts long audio in another way and can apply vocabulary
+            // terms, so this text is a preview only.
+            let window = 15 * rate
+            plan = [
+                "kind": "chunks", "single": window, "max": window, "search": 5 * rate,
+                "separator": " ", "authoritative": false,
+            ]
+        } else {
+            live = nil
+            throw NSError(domain: "SottoASR", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "ASR has not been initialized"])
+        }
+        plan["session"] = liveSessions
+        return String(decoding: try JSONSerialization.data(withJSONObject: plan), as: UTF8.self)
+    }
+
+    /// Decodes audio of the open window of live session `id`: 16 kHz samples
+    /// that start `offset` samples after the start of the window.
+    ///
+    /// `commit` (with `offset` 0 and the complete window) keeps the window
+    /// in the transcript. Without it the call is a preview. Previews of a
+    /// sliding plan can start inside the window, where an earlier preview
+    /// still has a few seconds of the same audio: the token lists are merged
+    /// on that overlap, as the windows of the transcript are.
+    ///
+    /// With a sliding plan the result is the text of the recording so far.
+    /// With a chunk plan it is the text of this audio only.
+    func liveDecode(session id: Int, samples: [Float], offset: Int, commit: Bool) throws -> String {
+        guard let session = live, session.id == id else {
+            throw NSError(domain: "SottoASR", code: 4,
+                          userInfo: [NSLocalizedDescriptionKey: "This live transcription is no longer in progress"])
+        }
+        if let cohereModels = self.cohereModels {
+            return try waitForAsync {
+                let pipeline = self.coherePipeline ?? CoherePipeline()
+                self.coherePipeline = pipeline
+                let result = try await pipeline.transcribe(
+                    audio: samples,
+                    models: cohereModels,
+                    language: session.language,
+                    transcriptMode: session.mode
+                )
+                guard session.sliding else { return result.text }
+                var state = session
+                if commit {
+                    state.committed = CoherePipeline.mergeTokenStreams(prefix: state.committed, suffix: result.tokenIds)
+                    (state.previewBase, state.previewLast, state.previewOffset) = ([], [], 0)
+                } else {
+                    if offset == 0 {
+                        state.previewBase = []
+                    } else if offset != state.previewOffset {
+                        // The preview moved on: what the last one gave is now
+                        // the text before this one.
+                        state.previewBase = CoherePipeline.mergeTokenStreams(
+                            prefix: state.previewBase, suffix: state.previewLast)
+                    }
+                    state.previewOffset = offset
+                    state.previewLast = result.tokenIds
+                }
+                self.live = state
+                var tokens = state.committed
+                if !commit {
+                    let open = CoherePipeline.mergeTokenStreams(prefix: state.previewBase, suffix: state.previewLast)
+                    tokens = CoherePipeline.mergeTokenStreams(prefix: tokens, suffix: open)
+                }
+                return CoherePipeline.convertTokensToText(tokens, vocabulary: cohereModels.vocabulary)
+            }
+        }
+        guard let manager else {
+            throw NSError(domain: "SottoASR", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "ASR has not been initialized"])
+        }
+        return try waitForAsync {
+            // Each window is independent: no predictor state is carried over.
+            var state = try TdtDecoderState()
+            return try await manager.transcribe(samples, decoderState: &state).text
         }
     }
 }
@@ -333,6 +484,95 @@ public func transcribeFileWithOptions(
         error.pointee = strdup(failure.localizedDescription)
         return -1
     }
+}
+
+@_cdecl("sotto_asr_transcribe_samples")
+public func transcribeSamples(
+    _ handle: UnsafeMutableRawPointer,
+    _ samples: UnsafePointer<Float>,
+    _ count: Int,
+    _ language: UnsafePointer<CChar>?,
+    _ transcriptMode: UnsafePointer<CChar>?,
+    _ text: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+    _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+) -> Int32 {
+    do {
+        let result = try Unmanaged<AsrBridge>.fromOpaque(handle).takeUnretainedValue().transcribe(
+            samples: Array(UnsafeBufferPointer(start: samples, count: count)),
+            language: language.map { String(cString: $0) },
+            transcriptMode: transcriptMode.map { String(cString: $0) })
+        guard let copied = strdup(result) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
+        }
+        text.pointee = copied
+        return 0
+    } catch let failure {
+        error.pointee = strdup(failure.localizedDescription)
+        return -1
+    }
+}
+
+@_cdecl("sotto_asr_live_begin")
+public func beginLiveTranscription(
+    _ handle: UnsafeMutableRawPointer,
+    _ language: UnsafePointer<CChar>?,
+    _ transcriptMode: UnsafePointer<CChar>?,
+    _ plan: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+    _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+) -> Int32 {
+    do {
+        let result = try Unmanaged<AsrBridge>.fromOpaque(handle).takeUnretainedValue().liveBegin(
+            language: language.map { String(cString: $0) },
+            transcriptMode: transcriptMode.map { String(cString: $0) })
+        guard let copied = strdup(result) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
+        }
+        plan.pointee = copied
+        return 0
+    } catch let failure {
+        error.pointee = strdup(failure.localizedDescription)
+        return -1
+    }
+}
+
+@_cdecl("sotto_asr_live_decode")
+public func decodeLiveWindow(
+    _ handle: UnsafeMutableRawPointer,
+    _ session: Int,
+    _ samples: UnsafePointer<Float>,
+    _ count: Int,
+    _ offset: Int,
+    _ commit: Bool,
+    _ text: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+    _ error: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
+) -> Int32 {
+    do {
+        let window = Array(UnsafeBufferPointer(start: samples, count: count))
+        let result = try Unmanaged<AsrBridge>.fromOpaque(handle).takeUnretainedValue()
+            .liveDecode(session: session, samples: window, offset: offset, commit: commit)
+        guard let copied = strdup(result) else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
+        }
+        text.pointee = copied
+        return 0
+    } catch let failure {
+        error.pointee = strdup(failure.localizedDescription)
+        return -1
+    }
+}
+
+/// The quietest point of `samples[from..<to]`, where the batch path of the
+/// model cuts a chunk. The caller keeps `from <= to <= count`.
+@_cdecl("sotto_asr_live_cut")
+public func quietestLiveCut(
+    _ samples: UnsafePointer<Float>,
+    _ count: Int,
+    _ from: Int,
+    _ to: Int
+) -> Int {
+    CoherePipeline.quietestWindowStart(
+        Array(UnsafeBufferPointer(start: samples, count: count)),
+        from: from, to: to, windowSamples: CohereAsrConfig.pauseEnergyWindowSamples)
 }
 
 @_cdecl("sotto_vocabulary_download")

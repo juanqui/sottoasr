@@ -27,6 +27,7 @@ Local-first, privacy-first speech-to-text for macOS. Press a hotkey, speak, and 
 - Optional cloud speech engine: the `speech_engine` setting replaces the local engine with AWS Transcribe (no local speech model in memory)
 - Optional cloud cleanup engine: the `cleanup_engine` setting replaces the local cleanup model with AWS Bedrock. One cleanup backend at a time. In Amazon Bedrock mode, no sidecar and no cleanup model in memory
 - Floating overlay window with Canvas-based waveform (ring buffer + dynamic range normalization)
+- Live transcription (`live_transcript` setting, on by default): the local engine transcribes the recording while the user speaks. It uses the same model and windows as for the file. The overlay shows a caption. The WAV file stays the source of truth: if the live transcript cannot be used, the pipeline transcribes the file. With AWS Transcribe and the setting on, the audio goes to AWS while the user speaks
 - Clipboard + CGEvent Cmd+V for paste-at-cursor (requires Accessibility permission)
 - Local by default. Audio or text leaves the Mac only through a feature that the user turned on, and that the interface names. No telemetry.
 - Multi-page Vite setup (separate HTML entries for overlay, history, settings, onboarding)

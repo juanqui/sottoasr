@@ -95,6 +95,9 @@ pub(crate) async fn install_engine(state: &AppState) -> bool {
     let settings = state.settings.lock().await.clone();
     let cloud = settings.speech_engine == SpeechEngine::AwsTranscribe;
     let previous = std::mem::replace(&mut *installed, create_engine(&settings));
+    // A live transcription belongs to the engine that started it. Dropping
+    // it also ends a cloud request that still receives the recording.
+    *state.live.lock().unwrap_or_else(|error| error.into_inner()) = None;
     state.cloud_speech.store(cloud, Ordering::SeqCst);
     // A cloud engine can transcribe at once. A local engine must load first.
     state.is_model_loaded.store(cloud, Ordering::SeqCst);

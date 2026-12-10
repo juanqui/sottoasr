@@ -36,7 +36,7 @@ these outbound requests:
 | Cleanup runtime packages | PyPI (`pypi.org`, `files.pythonhosted.org`), hash-locked wheels only | At launch with AI cleanup on, or when you turn cleanup on, if the runtime is missing or differs from the bundled lock file. Each time you repair the runtime. |
 | Cleanup model | `huggingface.co` (model information and files), pinned revision, verified by SHA-256 | When AI cleanup is on and the model is not downloaded: when you turn cleanup on, or at launch. |
 | Standalone Python | `github.com` (python-build-standalone release), pinned URL, verified by SHA-256 | When SottoASR builds, updates or repairs the cleanup runtime and no native arm64 Python 3.11 to 3.14 is installed. |
-| Dictation audio (AWS Transcribe only) | The Amazon Transcribe streaming endpoint of the selected Region (`transcribestreaming.<region>.amazonaws.com`), over TLS. The action is `transcribe:StartStreamTranscription`, signed with the credentials of your AWS profile. | Only when "AWS Transcribe" is selected in Settings → Dictation: after each completed dictation, when you recover a kept recording, and when you click "Test connection" (one second of silence). SottoASR sends a dictation after the recording ends, as 16 kHz 16-bit PCM. It does not send a cancelled recording. |
+| Dictation audio (AWS Transcribe only) | The Amazon Transcribe streaming endpoint of the selected Region (`transcribestreaming.<region>.amazonaws.com`), over TLS. The action is `transcribe:StartStreamTranscription`, signed with the credentials of your AWS profile. | Only with "AWS Transcribe" in Settings → Dictation: for each dictation, when you recover a kept recording, and for "Test connection" (one second of silence). The audio is 16 kHz 16-bit PCM. With "Live transcript" on, SottoASR sends the audio while you speak. If you cancel, AWS already has the audio up to the cancel, and SottoASR sends nothing more. If the live request fails, SottoASR sends the recorded file after the stop. Then AWS receives and bills that audio two times. With "Live transcript" off, SottoASR sends a dictation after the recording ends, and it does not send a cancelled recording. |
 | Dictation text (AWS Bedrock only) | The Amazon Bedrock runtime endpoint of the selected Region (`bedrock-runtime.<region>.amazonaws.com`), over TLS. The action is `bedrock:InvokeModel` on an inference profile, signed with the credentials of your AWS profile. AWS processes the text in the geography of the inference profile, or in any commercial AWS Region for a global profile. Settings shows which. | Only when AI cleanup is on and "AWS Bedrock" is selected in Settings → Dictation: after each completed dictation, when you reprocess a kept recording, and when you click "Test connection" (one fixed sentence). SottoASR sends only the windows of the text that cleanup can change, of at most 100 words each. It sends nothing for a text with nothing to clean, a text in another language, or a cancelled or interrupted recording. It never sends audio, History, your vocabulary words or your replacement rules. |
 
 These downloads follow HTTP redirects to the file servers of GitHub and
@@ -52,6 +52,11 @@ your profile has a `credential_process` command, the SDK runs that command
 with your user rights. Logs name the AWS profile, the Region and the Amazon
 Bedrock model, never a key or a token. The AWS Bedrock engine logs no
 dictation text.
+
+With "Live transcript" on, SottoASR shows the words of a recording in a caption
+in its overlay window. The caption text goes only to that window. The live
+transcription writes no transcript text to the log or to disk. With the local
+engine, the live transcription runs on this Mac.
 
 By default, AWS can keep the audio that Amazon Transcribe processes to improve
 its services. An AWS Organizations opt-out policy stops that

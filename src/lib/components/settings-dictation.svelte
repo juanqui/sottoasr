@@ -17,6 +17,8 @@
   let connected = $derived(devices !== null && devices.some((device) => device.name === selectedDevice));
   // The local setup applies to "On this Mac", also while that choice prepares the model and the draft still has AWS Bedrock.
   let local = $derived(settingsStore.current.cleanup_engine === 'local' || cleanup.selectingLocal);
+  let liveHint = $derived('Show your words next to the recording pill while you speak, and paste sooner when you stop.'
+    + (settingsStore.current.speech_engine === 'aws_transcribe' ? ' With AWS Transcribe, SottoASR sends the audio while you speak.' : ''));
 
   function toggleCleanup(enabled: boolean) {
     if (!enabled) { cleanup.cancel(); settingsStore.update('llm_cleanup_enabled', false); }
@@ -69,6 +71,8 @@
       <button class="secondary-button" type="button" onclick={() => refreshDevices()}>Try again</button>
     </div>
   {/if}
+  <SettingsToggle label="Live transcript" hint={liveHint}
+    checked={settingsStore.current.live_transcript} onchange={(value) => settingsStore.update('live_transcript', value)} />
   <SettingsToggle label="Sound cues" hint="Play a short sound when recording starts, stops, or is cancelled, and when something goes wrong."
     checked={settingsStore.current.sound_cues} onchange={(value) => settingsStore.update('sound_cues', value)} />
 </section>

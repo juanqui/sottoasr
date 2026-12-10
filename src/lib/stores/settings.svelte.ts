@@ -10,7 +10,7 @@ export function createDefaultSettings(): Settings {
     show_overlay: true, auto_paste: true, restore_clipboard: true, restore_focus_before_paste: true,
     launch_at_login: false,
     llm_cleanup_enabled: false, llm_cleanup_mode: 'retype', dictionary: [], vocabulary: [], auto_check_updates: true,
-    input_device: null, sound_cues: false, history_retention_days: 0, audio_retention_days: 0,
+    input_device: null, sound_cues: false, live_transcript: true, history_retention_days: 0, audio_retention_days: 0,
     speech_engine: 'local', local_language: 'auto', local_transcript_mode: 'verbatim',
     aws_transcribe: { profile: null, region: null, language: 'en-US', vocabulary_name: null },
     cleanup_engine: 'local', aws_bedrock: { profile: null, region: null, model: 'haiku-5.5' },

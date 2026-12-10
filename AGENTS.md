@@ -45,6 +45,7 @@ npm run check
 - **Optional cloud speech engine.** The `speech_engine` setting replaces the local engine with AWS Transcribe. Then no local speech model is in memory.
 - **Optional cloud cleanup engine.** The `cleanup_engine` setting replaces the local cleanup model with AWS Bedrock. One cleanup backend exists at a time. In Amazon Bedrock mode no sidecar starts and no cleanup model is in memory.
 - **Floating overlay window** with Canvas-based waveform (ring buffer + dynamic range normalization).
+- **Live transcription.** With the `live_transcript` setting on (the default), the local engine transcribes the recording while the user speaks. It uses the same model and the same windows as the transcription of the file. The overlay shows the words in a caption. The WAV file stays the source of truth: if the live transcript cannot be used, the pipeline transcribes the file. With AWS Transcribe and the setting on, the audio goes to AWS while the user speaks.
 - **Clipboard + CGEvent Cmd+V** for paste-at-cursor (requires Accessibility permission).
 - **Local by default.** Audio or text leaves the Mac only through a feature that the user turned on, and that the interface names. No telemetry.
 - **Multi-page Vite setup** (separate HTML entries for overlay, history, settings, onboarding).

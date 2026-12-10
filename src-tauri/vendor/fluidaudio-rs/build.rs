@@ -63,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Package.resolved");
     println!("cargo:rerun-if-changed=patches/model-registry-revision.patch");
     println!("cargo:rerun-if-changed=patches/tree-lister-revision.patch");
+    println!("cargo:rerun-if-changed=patches/cohere-live-windows.patch");
 
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let build = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("swift-build");
@@ -95,6 +96,12 @@ fn main() {
         &manifest.join("patches/tree-lister-revision.patch"),
         "0ac831657c565eb62184169beeb5d0e4fe8cf4c472478b4f9deb37ac1f924a49",
         "ecfb8cbf62dd1b67d8cee76efa117a8d10221e6e06e50b3e34e51a1446fe27f7");
+    // Live transcription calls the SDK's own long-audio functions.
+    apply_pinned_patch(&checkout,
+        "Sources/FluidAudio/ASR/Cohere/CoherePipeline.swift",
+        &manifest.join("patches/cohere-live-windows.patch"),
+        "6190e26c09cd86b9785558f3ab8494883308127880ca0f4d5d6526160164a663",
+        "8be14788d16ee5a9a8cf0cf301dcdf85c91bcd22d1693ecf902282d68874cf79");
     let status = Command::new("swift")
         .args(["build", "-c", "release", "--arch", arch, "--build-path"])
         .arg(&build)

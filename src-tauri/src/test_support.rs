@@ -74,11 +74,24 @@ impl AudioCaptureBackend for MockAudioCapture {
 
 // ======================== MockAsrEngine ========================
 
+/// How a `MockAsrEngine` transcribes live.
+#[derive(Default)]
+pub enum MockLive {
+    /// Only completed recordings, like an engine without live transcription.
+    #[default]
+    Unsupported,
+    /// Through `live::run_windows`: every window decodes to `text`.
+    Windows { plan: crate::asr::live::LivePlan, text: Result<String, String> },
+    /// A live task that never ends.
+    Stalled,
+}
+
 /// Mock ASR engine that returns a canned transcription.
 pub struct MockAsrEngine {
     /// Text to return from transcribe_file/transcribe_samples.
     response: Result<String, String>,
     vocabulary_response: Option<(Vec<String>, String)>,
+    live: MockLive,
 }
 
 impl MockAsrEngine {
@@ -87,6 +100,7 @@ impl MockAsrEngine {
         Self {
             response: Ok(text.to_string()),
             vocabulary_response: None,
+            live: MockLive::Unsupported,
         }
     }
 
@@ -94,6 +108,7 @@ impl MockAsrEngine {
         Self {
             response: Ok(base.into()),
             vocabulary_response: Some((terms.iter().map(|term| (*term).to_owned()).collect(), text.into())),
+            live: MockLive::Unsupported,
         }
     }
 
@@ -102,7 +117,27 @@ impl MockAsrEngine {
         Self {
             response: Err(error.to_string()),
             vocabulary_response: None,
+            live: MockLive::Unsupported,
         }
+    }
+
+    /// A mock whose completed recordings give `batch` and whose live
+    /// transcription gives `live`. `authoritative`: the live text is the
+    /// transcript, not a preview only.
+    pub fn with_live(batch: &str, live: Result<&str, &str>, authoritative: bool) -> Self {
+        use crate::asr::live::LivePlan;
+        let second = crate::audio::resample::TARGET_RATE as usize;
+        let plan = if authoritative {
+            LivePlan::Sliding { window: 35 * second, hop: 30 * second }
+        } else {
+            LivePlan::Chunks { single: 15 * second, max: 15 * second, search: 5 * second, separator: " ".into(), authoritative }
+        };
+        let text = live.map(str::to_owned).map_err(str::to_owned);
+        Self { live: MockLive::Windows { plan, text }, ..Self::with_text(batch) }
+    }
+
+    pub fn with_stalled_live(batch: &str) -> Self {
+        Self { live: MockLive::Stalled, ..Self::with_text(batch) }
     }
 }
 
@@ -152,6 +187,36 @@ impl AsrEngine for MockAsrEngine {
 
     fn backend_name(&self) -> &'static str {
         "mock"
+    }
+
+    fn live(&mut self, context: crate::asr::live::LiveContext) -> Option<crate::asr::live::LiveTask> {
+        match &self.live {
+            MockLive::Unsupported => None,
+            MockLive::Windows { .. } => Some(Box::pin(crate::asr::live::run_windows(context))),
+            MockLive::Stalled => Some(Box::pin(async move {
+                // Keeps the audio feed open, as a task that is still busy does.
+                let _context = context;
+                std::future::pending().await
+            })),
+        }
+    }
+
+    fn live_begin(
+        &mut self,
+        _language: &str,
+        _transcript_mode: crate::models::AsrTranscriptMode,
+    ) -> Result<crate::asr::live::LiveSession, String> {
+        match &self.live {
+            MockLive::Windows { plan, .. } => Ok(crate::asr::live::LiveSession { id: 1, plan: plan.clone() }),
+            _ => Err("no live transcription".into()),
+        }
+    }
+
+    fn live_decode(&mut self, _session: u64, _audio: &[f32], _offset: usize, _commit: bool) -> Result<String, String> {
+        match &self.live {
+            MockLive::Windows { text, .. } => text.clone(),
+            _ => Err("no live transcription".into()),
+        }
     }
 }
 
@@ -388,6 +453,8 @@ pub struct CollectingEvents {
     pub recording_cancelled: Mutex<bool>,
     pub time_warnings: Mutex<Vec<u64>>,
     pub failures: Mutex<Vec<Failure>>,
+    /// Every start (`true`) and end (`false`) of a wait for the speech model.
+    pub model_loading: Mutex<Vec<bool>>,
     pub cleanup_statuses: Mutex<Vec<LlmCleanupStatus>>,
     /// `(id, clipboard_only)` for every completed delivery.
     pub paste_ids: Mutex<Vec<(String, bool)>>,
@@ -397,6 +464,8 @@ pub struct CollectingEvents {
     pub history_errors: Mutex<Vec<String>>,
     pub recordings_changed: Mutex<usize>,
     pub outcomes: Mutex<Vec<(u64, Outcome)>>,
+    /// `(generation, update)` for every live caption update.
+    pub live_updates: Arc<Mutex<Vec<(u64, crate::asr::live::LiveUpdate)>>>,
 }
 
 impl CollectingEvents {
@@ -431,6 +500,9 @@ impl PipelineEvents for CollectingEvents {
     fn failure(&self, failure: Failure) {
         self.failures.lock().unwrap().push(failure);
     }
+    fn model_loading(&self, loading: bool) {
+        self.model_loading.lock().unwrap().push(loading);
+    }
     fn cleanup_status(&self, status: &LlmCleanupStatus) {
         self.cleanup_statuses.lock().unwrap().push(status.clone());
     }
@@ -446,6 +518,16 @@ impl PipelineEvents for CollectingEvents {
     }
     fn recordings_changed(&self) {
         *self.recordings_changed.lock().unwrap() += 1;
+    }
+    fn spawn(&self, task: crate::pipeline::Background) {
+        // A test without a runtime has no live transcription.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(task);
+        }
+    }
+    fn live_caption(&self, generation: u64) -> Box<dyn Fn(crate::asr::live::LiveUpdate) + Send + Sync> {
+        let updates = Arc::clone(&self.live_updates);
+        Box::new(move |update| updates.lock().unwrap().push((generation, update)))
     }
     fn finished(&self, generation: u64, outcome: Outcome) -> Linger<'_> {
         self.outcomes.lock().unwrap().push((generation, outcome));

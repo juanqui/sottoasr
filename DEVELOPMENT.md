@@ -128,14 +128,15 @@ Each entry script first calls `forwardConsoleToLog()` from `src/lib/utils/consol
 | `dictionary.rs` | Exact replacements |
 | `process.rs` | Owned child processes, bounded commands, cleanup at exit |
 | `audio/capture.rs` | cpal capture, microphone selection, authorization and silence errors |
-| `audio/recovery.rs` | The disk writer: private WAV checkpoints and the stall watchdog |
-| `audio/wav.rs` | WAV serialization, and deletion of a WAV after the history save |
+| `audio/recovery.rs` | The disk writer: private WAV checkpoints, the stall watchdog, and the audio tap (`AudioTap`) that gives each written chunk to the live transcription |
+| `audio/wav.rs` | WAV serialization, `read_at_16k` (the 16 kHz samples of a recording, for Cohere Transcribe 2.0 Nano), and deletion of a WAV after the history save |
 | `audio/cue.rs` | Optional system sounds for start, stop, cancel, busy and error |
-| `audio/resample.rs` | Streaming rubato resampler to 16 kHz (`Resampler16k`), for AWS Transcribe and the ONNX backend |
-| `asr/engine.rs` | The `AsrEngine` trait, the engine lock, and `create_engine`, which makes the engine that the settings select |
+| `audio/resample.rs` | Streaming rubato resampler to 16 kHz (`Resampler16k`), for live transcription, AWS Transcribe, the recording file of Cohere Transcribe 2.0 Nano and the ONNX backend |
+| `asr/engine.rs` | The `AsrEngine` trait (with `live`, `live_begin`, `live_decode` and `live_cut`), the engine lock, and `create_engine`, which makes the engine that the settings select |
+| `asr/live.rs` | Live transcription: the window plan (`Windows`), the window and preview passes of a local engine (`run_windows`), and the task of one recording (`live_job`, `LiveHandle`) |
 | `asr/fluidaudio_backend.rs` | FluidAudio backend (default) |
 | `asr/parakeet_backend.rs` | parakeet-rs ONNX backend (`asr-parakeet`) |
-| `asr/aws_transcribe.rs` | AWS Transcribe engine (optional, cloud): the request, the Regions, the languages, the error text and the connection test |
+| `asr/aws_transcribe.rs` | AWS Transcribe engine (optional, cloud): the request, the live request, the Regions, the languages, the error text and the connection test |
 | `asr/model.rs` | Speech model preparation, download progress, re-download |
 | `asr/integrity.rs` | SHA-256 checks of the speech and vocabulary models against `model-manifest.json` |
 | `asr/vocabulary.rs` | Vocabulary validation and acoustic candidate selection |
@@ -173,10 +174,15 @@ User presses a hotkey
     → audio/capture.rs opens the selected or default microphone (cpal)
       → audio/recovery.rs writes the WAV and checkpoints it every second
       → the overlay shows the input level (audio-level event)
+      → (Live transcript on) pipeline::start_live starts the live task (asr/live.rs)
+        → the WAV writer gives each written chunk to the audio tap
+          → the engine transcribes the audio in windows during the recording
+            → the overlay shows the caption (live-transcript event)
 User releases the key (or presses toggle again)
   → pipeline::claim_and_finish claims the recording and finalizes the WAV
     → pipeline::complete runs in a spawned task:
-      → transcribe_with_deadline (60 s + half the recording length)
+      → pipeline::live_result waits up to 15 s for the live transcript
+      → if there is none, transcribe_with_deadline (60 s + half the recording length)
         → vocabulary, then exact replacements (dictionary.rs)
           → optional cleanup (llm/: the local sidecar, or Amazon Bedrock), with a hard 60 s limit
             → paste or copy (paste/)
@@ -185,7 +191,16 @@ User releases the key (or presses toggle again)
                   → state returns to Idle
 ```
 
-Cancel follows the same path. It pastes nothing. With the local engine, it saves the transcript in History as cancelled. With AWS Transcribe, `pipeline::complete` does not transcribe the recording: it saves a cancelled entry without text, then deletes the WAV.
+Cancel follows the same path. It pastes nothing. With the local engine, it saves the transcript in History as cancelled. With AWS Transcribe, `pipeline::complete` does not transcribe the recording: it saves a cancelled entry without text, then deletes the WAV. With Live transcript on, the live request ends at the cancel, but AWS already has the audio up to the cancel.
+
+`pipeline::live_result` uses the live transcript only when all of these conditions are true:
+
+- The live task ended without an error within 15 s of the stop.
+- It received every sample of the recording.
+- The language and the transcript mode did not change during the recording.
+- The engine gives the same text for the file. Cohere Transcribe 2.0 Nano and AWS Transcribe do. For a Parakeet model, the live text is only a preview.
+
+Otherwise the pipeline transcribes the WAV file. A model reload, a change of the speech engine, a Save with Live transcript off, or a new recording ends the live task.
 
 Cleanup uses one backend at a time. `engine::ensure_running` (`llm/engine.rs`) makes the backend of the saved cleanup engine: `LlmEngine` (the Python sidecar) for the local engine, or `BedrockCleanup` (`llm/bedrock.rs`) for AWS Bedrock. In Amazon Bedrock mode no sidecar starts and no cleanup model is in memory. Both backends only propose edits. The same validator decides which deletions apply, and the text is rebuilt from the original.
 
@@ -282,6 +297,16 @@ python3 scripts/check-vocabulary-cache.py
 
 These probes test the loaders of the FluidAudio bridge. They need no model and no network. They need a previous `cargo build` or `cargo test`, because they use the Swift build in `src-tauri/target/`. `check-asr-cache.py` checks that a failed load or download keeps every file, that model URLs use the pinned commits, and that the SDK does not pin those repositories itself. CI does not run these probes. Run them after you change the FluidAudio version or a file in `src-tauri/vendor/fluidaudio-rs/`.
 
+### Live Transcript Check
+
+```bash
+python3 scripts/check-live-transcript.py           # full run, about 20 minutes
+python3 scripts/check-live-transcript.py --quick   # only the short fixtures
+python3 scripts/check-live-transcript.py --release # an optimized build: the times of the released app
+```
+
+This check runs live transcription on the real speech model, without a microphone. It makes speech with `say` and sends it through the recording writer and the audio tap at the speed of a microphone. Then it compares the live transcript with the transcript of the recorded file. It needs Xcode, Rust, the macOS voices (Samantha, and a Japanese voice for the chunk plan) and the speech model that SottoASR downloaded. It downloads nothing. The script runs the ignored Rust test `asr::fluidaudio_backend::real_model::the_live_transcript_of_a_recording_is_the_transcript_of_its_file`. `--previous-model` loads a Parakeet model, whose live text is only a preview. `--only a,b` runs the named fixtures, and `--passes` prints the time of each pass. CI does not run this check. Run it after you change `asr/live.rs`, the bridge or the FluidAudio version.
+
 ### AWS Transcribe (Manual)
 
 The automated tests never call AWS. They test the settings rules, the profile list, the audio source, the error text and the engine selection with sample files and SDK errors that the tests build. To test the cloud engine against the real service:
@@ -290,7 +315,7 @@ The automated tests never call AWS. They test the settings rules, the profile li
 2. Start the app (`cargo tauri dev`, or `open` the built `SottoASR.app`).
 3. In **Settings → Dictation → Speech recognition**, select **AWS Transcribe**. Then select the profile, the Region and the language.
 4. Click **Test connection**. SottoASR sends one second of silence and shows the Region and the time, or the error.
-5. Click **Save** and dictate. To go back to the local engine, select **On this Mac** and click **Save**.
+5. Click **Save** and dictate. Do one dictation and one cancel with **Live transcript** on, and the same with it off (**Settings → Dictation → Recording**). To go back to the local engine, select **On this Mac** and click **Save**.
 
 AWS bills the account for each second of audio, also for these tests.
 
@@ -419,7 +444,7 @@ The development build and an installed SottoASR use the same data folder and the
 
 ### Speech Model Download and Upgrade
 
-At first launch, onboarding downloads Parakeet Ultra (about 630 MB), verifies each file against the bundled SHA-256 manifest and shows the progress. If model files are missing at a later launch, or a newly downloaded file failed verification, the download runs again. A dictation that stops while the model downloads or loads fails at once with "Speech model is still loading; your recording was kept." If loading failed, the message gives the load error and says that the recording was kept.
+At first launch, onboarding downloads Parakeet Ultra (about 630 MB), verifies each file against the bundled SHA-256 manifest and shows the progress. If model files are missing at a later launch, or a newly downloaded file failed verification, the download runs again. A dictation that stops while the model downloads or loads waits for the model. The overlay shows "Loading speech model..." during the wait, then the dictation continues as usual. If the model is not ready after 5 minutes, the dictation fails with "Speech model is still loading; your recording was kept." If loading failed, the message gives the load error and says that the recording was kept.
 
 An installation that already has the verified Parakeet TDT v3 files does not show onboarding. It starts and dictates with Parakeet TDT v3 as before. Parakeet Ultra then downloads in the background and is verified. When no dictation is in progress, the app replaces Parakeet TDT v3 with it in memory. Settings shows "Ready" and a notice during this time. If the download fails, for example offline, Parakeet TDT v3 stays in use and the next launch tries again.
 
@@ -468,7 +493,8 @@ A value of `2` means allowed and `0` means denied. If the query cannot read the 
 |---|---|---|
 | "Paste failed" after a rebuild | Accessibility permission lost | Re-add SottoASR in Accessibility settings |
 | App appears in Dock | Launched via raw binary | Launch via `open SottoASR.app` |
-| "Speech model is still loading; your recording was kept." | The model downloads or loads | Wait for the model, then reprocess the recording from History |
+| "Speech model is still loading; your recording was kept." | The model did not download and load in 5 minutes | Wait for the model, then reprocess the recording from History |
+| "Speech model is not loaded; your recording was kept. Open Settings to load it." | No speech model is in memory and none loads | Load speech recognition in Settings, then reprocess the recording from History |
 | "SottoASR does not have Microphone access..." | Microphone permission denied | Grant it in System Settings > Privacy & Security > Microphone |
 | "The microphone sent only silence..." | Permission off, or the microphone is muted | Grant access, or examine the microphone |
 | "The microphone ... is not connected" | The selected microphone is absent | Connect it, or select another microphone in Settings → Dictation |

@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod live;
 pub mod model;
 pub mod aws_transcribe;
 

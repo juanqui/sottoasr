@@ -28,7 +28,10 @@
     const saved = settingsStore.saved;
     const cloudSpeech = saved?.speech_engine === 'aws_transcribe';
     const cloudCleanup = !!saved?.llm_cleanup_enabled && saved.cleanup_engine === 'aws_bedrock';
-    return (cloudSpeech ? 'Speech recognition uses AWS Transcribe. SottoASR sends each completed dictation to AWS.' : 'Speech recognition uses Cohere Transcribe 2.0 Nano.')
+    const speech = !cloudSpeech ? 'Speech recognition uses Cohere Transcribe 2.0 Nano.'
+      : saved.live_transcript ? 'Speech recognition uses AWS Transcribe. SottoASR sends the audio to AWS while you dictate. If you cancel a recording, AWS already has the audio up to the moment you cancel.'
+      : 'Speech recognition uses AWS Transcribe. SottoASR sends each completed dictation to AWS.';
+    return speech
       + (cloudCleanup ? ' AI cleanup uses AWS Bedrock. SottoASR sends dictation text to AWS.' : '')
       + (cloudSpeech || cloudCleanup ? ' History and kept recordings stay on your Mac.' : ' Recordings and transcripts stay on your Mac.');
   });

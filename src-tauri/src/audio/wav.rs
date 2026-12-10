@@ -4,6 +4,9 @@
 use std::io::{Seek, Write};
 use std::path::Path;
 
+#[cfg(feature = "asr-fluidaudio")]
+use super::resample::{Resampler16k, TARGET_RATE};
+
 pub const TRAILING_SILENCE_MS: u32 = 750;
 
 pub fn captured_duration_ms(sample_count: usize, sample_rate: u32) -> u64 {
@@ -11,6 +14,81 @@ pub fn captured_duration_ms(sample_count: usize, sample_rate: u32) -> u64 {
         return 0;
     }
     ((sample_count as u128 * 1000) / sample_rate as u128) as u64
+}
+
+/// A recording that is read as mono samples at its own rate, about 100 ms
+/// per block, so that a long recording is never in memory at that rate.
+pub struct MonoWav {
+    reader: hound::WavReader<std::io::BufReader<std::fs::File>>,
+    channels: usize,
+    float: bool,
+    /// Makes an integer sample a value from -1 to 1.
+    scale: f32,
+    /// Interleaved samples per block.
+    block: usize,
+    pub sample_rate: u32,
+    pub duration_secs: f64,
+}
+
+fn unreadable(error: hound::Error) -> String {
+    format!("Could not read the recording: {error}")
+}
+
+impl MonoWav {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let reader = hound::WavReader::open(path).map_err(unreadable)?;
+        let spec = reader.spec();
+        if spec.channels == 0 || spec.sample_rate == 0 {
+            return Err("Could not read the recording: it has no audio format.".into());
+        }
+        let channels = spec.channels as usize;
+        Ok(Self {
+            channels,
+            float: spec.sample_format == hound::SampleFormat::Float,
+            scale: 1.0 / (1_i64 << spec.bits_per_sample.clamp(1, 32).saturating_sub(1)) as f32,
+            block: (spec.sample_rate as usize / 10).max(1) * channels,
+            sample_rate: spec.sample_rate,
+            duration_secs: reader.duration() as f64 / spec.sample_rate as f64,
+            reader,
+        })
+    }
+
+    /// The next block: the mean of the channels of each frame. Empty at the end.
+    pub fn next_block(&mut self) -> Result<Vec<f32>, String> {
+        let mut values = Vec::with_capacity(self.block);
+        if self.float {
+            for sample in self.reader.samples::<f32>().take(self.block) {
+                values.push(sample.map_err(unreadable)?);
+            }
+        } else {
+            for sample in self.reader.samples::<i32>().take(self.block) {
+                values.push(sample.map_err(unreadable)? as f32 * self.scale);
+            }
+        }
+        if self.channels == 1 {
+            return Ok(values);
+        }
+        Ok(values.chunks_exact(self.channels).map(|frame| frame.iter().sum::<f32>() / self.channels as f32).collect())
+    }
+}
+
+/// A whole recording as 16 kHz mono samples, and its duration in seconds.
+/// `Resampler16k` also makes the samples of a live transcription, so the
+/// model gets the same samples from the file as it got during the recording.
+#[cfg(feature = "asr-fluidaudio")]
+pub fn read_at_16k(path: &Path) -> Result<(Vec<f32>, f64), String> {
+    let mut wav = MonoWav::open(path)?;
+    let mut resampler = Resampler16k::new(wav.sample_rate)?;
+    let mut samples = Vec::with_capacity((wav.duration_secs * f64::from(TARGET_RATE)).ceil() as usize);
+    loop {
+        let block = wav.next_block()?;
+        if block.is_empty() {
+            break;
+        }
+        resampler.push(&block, &mut samples)?;
+    }
+    resampler.finish(&mut samples)?;
+    Ok((samples, wav.duration_secs))
 }
 
 #[cfg(any(feature = "asr-fluidaudio", test))]

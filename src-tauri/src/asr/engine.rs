@@ -55,6 +55,40 @@ pub trait AsrEngine: Send {
 
     /// Get a human-readable name for this backend.
     fn backend_name(&self) -> &'static str;
+
+    /// Start the live transcription of the recording whose audio `context`
+    /// holds. `None`: this engine transcribes only completed recordings.
+    /// The returned task runs without the engine lock.
+    fn live(&mut self, _context: super::live::LiveContext) -> Option<super::live::LiveTask> {
+        None
+    }
+
+    /// Engines that use `live::run_windows`: start a new live transcription
+    /// (the last one ends) and say how to cut a recording into windows.
+    fn live_begin(
+        &mut self,
+        _language: &str,
+        _transcript_mode: crate::models::AsrTranscriptMode,
+    ) -> Result<super::live::LiveSession, String> {
+        Err("This speech engine has no live transcription".into())
+    }
+
+    /// Decode 16 kHz mono audio of the open window of live transcription
+    /// `session`. The audio starts `offset` samples after the start of the
+    /// window; only previews of a sliding plan start inside it. `commit`
+    /// keeps the window in the transcript. An engine that did not begin
+    /// `session`, or began another one since, returns an error.
+    ///
+    /// With a sliding plan the result is the text of the recording so far.
+    /// With a chunk plan it is the text of this audio.
+    fn live_decode(&mut self, _session: u64, _audio: &[f32], _offset: usize, _commit: bool) -> Result<String, String> {
+        Err("This speech engine has no live transcription".into())
+    }
+
+    /// Chunk plans: where to end a chunk in `audio[from..to]`.
+    fn live_cut(&mut self, _audio: &[f32], from: usize, to: usize) -> usize {
+        (from + to) / 2
+    }
 }
 
 /// Result from an ASR transcription.

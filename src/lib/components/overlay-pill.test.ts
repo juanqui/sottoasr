@@ -12,7 +12,7 @@ import OverlayPill from './overlay-pill.svelte';
 let component: ReturnType<typeof mount> | undefined;
 let target: HTMLDivElement;
 let latest: OverlaySnapshot;
-const idle = ():OverlaySnapshot => ({revision:0,generation:0,state:'Idle',started_at_ms:null,error:null});
+const idle = ():OverlaySnapshot => ({revision:0,generation:0,state:'Idle',started_at_ms:null,loading_model:false,caption_below:false,error:null});
 beforeEach(() => {
   vi.clearAllMocks(); listeners.clear(); latest=idle();
   vi.mocked(invoke).mockImplementation(async (command) => command === 'get_overlay_snapshot' ? idle() : undefined);
@@ -33,7 +33,7 @@ function fail(event:string,payload:DictationError) { publish({error:{event,paylo
 const button=(label:string)=>Array.from(target.querySelectorAll('button')).find((item)=>item.textContent?.trim()===label)!;
 
 it('recovers an error that happened before the overlay listener existed', async () => {
-  vi.mocked(invoke).mockResolvedValue({revision:4,generation:1,state:'Idle',started_at_ms:null,error:{event:'transcription-error',payload:{generation:1,error:'Audio was kept.',audio_path:'/tmp/sotto_fixture.wav'}}});
+  vi.mocked(invoke).mockResolvedValue({revision:4,generation:1,state:'Idle',started_at_ms:null,loading_model:false,caption_below:false,error:{event:'transcription-error',payload:{generation:1,error:'Audio was kept.',audio_path:'/tmp/sotto_fixture.wav'}}});
   await render(); await vi.waitFor(() => expect(target.textContent).toContain('Audio was kept.'));
   button('Show audio').click(); expect(invoke).toHaveBeenCalledWith('reveal_recording_audio',{path:'/tmp/sotto_fixture.wav'});
 });
@@ -49,7 +49,7 @@ it('ignores an older snapshot response after a newer live error and Idle state',
   vi.mocked(invoke).mockReturnValueOnce(new Promise((done)=>{resolve=done;}));
   await render(); publish({generation:1,state:'Transcribing'});
   fail('transcription-error',{generation:1,error:'New failure'}); publish({state:'Idle'});
-  resolve({revision:1,generation:1,state:'Recording',started_at_ms:Date.now(),error:null});
+  resolve({revision:1,generation:1,state:'Recording',started_at_ms:Date.now(),loading_model:false,caption_below:false,error:null});
   await Promise.resolve(); flushSync(); expect(target.textContent).toContain('New failure'); expect(button('Dismiss').disabled).toBe(false);
 });
 it('starts a new recording without restoring a stale predecessor error', async () => {
@@ -99,6 +99,12 @@ it('says cleanup is running and labels experimental output as a History suggesti
   expect(target.textContent).toContain('Suggestion in History');
   expect(target.textContent).not.toContain('Cleaned');
 });
+it('says that the speech model loads while a stopped dictation waits for it', async () => {
+  await render(); publish({generation:1,state:'Transcribing',loading_model:true});
+  expect(target.textContent).toContain('Loading speech model...'); expect(target.textContent).not.toContain('Transcribing');
+  publish({loading_model:false});
+  expect(target.textContent).toContain('Transcribing...'); expect(target.textContent).not.toContain('Loading speech model');
+});
 it('shows a brief busy notice when a start is refused and clears it by itself', async () => {
   await render(); publish({generation:1,state:'Recording',started_at_ms:Date.now()}); publish({state:'Transcribing'});
   vi.useFakeTimers();
@@ -117,4 +123,43 @@ it('keeps busy presses around an error from showing once the error is dismissed'
   vi.advanceTimersByTime(500);
   button('Dismiss').click(); await vi.waitFor(()=>expect(target.querySelector('.error-card')).toBeNull());
   expect(target.textContent).not.toContain('Still working');
+});
+function live(generation:number,stable:string,volatile:string) { listeners.get('live-transcript')!({payload:{generation,stable,volatile}}); flushSync(); }
+const caption=()=>target.querySelector<HTMLElement>('.live-caption');
+it('shows the live words of the current recording through Pasting and clears them at Idle', async () => {
+  await render(); publish({generation:2,state:'Recording',started_at_ms:Date.now()});
+  live(1,'Late words ',''); expect(caption()).toBeNull();
+  live(2,'Hello ','wor'); expect(caption()?.textContent).toContain('Hello wor');
+  expect(caption()?.querySelector('.listening')).not.toBeNull();
+  live(3,'Early words ',''); expect(caption()?.textContent).not.toContain('Early');
+  publish({state:'Transcribing'}); live(2,'Hello world.','');
+  expect(caption()?.textContent).toBe('Hello world.'); expect(target.textContent).toContain('Transcribing...');
+  publish({state:'CleaningUp'}); expect(caption()).not.toBeNull();
+  publish({state:'Pasting'}); expect(caption()).not.toBeNull();
+  publish({state:'Idle'}); expect(caption()).toBeNull();
+  live(2,'Hello world.',''); expect(caption()).toBeNull();
+});
+it('starts the caption empty for a new recording', async () => {
+  await render(); publish({generation:1,state:'Recording',started_at_ms:Date.now()}); live(1,'First ','take');
+  publish({generation:2,state:'Recording',started_at_ms:Date.now()}); expect(caption()).toBeNull();
+  live(2,'Second ',''); expect(caption()?.textContent).toContain('Second'); expect(caption()?.textContent).not.toContain('First');
+});
+it('replaces the caption with the error card and does not show the old words after dismissal', async () => {
+  await render(); publish({generation:1,state:'Recording',started_at_ms:Date.now()}); live(1,'Some words ','');
+  publish({state:'Transcribing'}); fail('transcription-error',{generation:1,error:'Decoder unavailable; audio was kept.'});
+  expect(caption()).toBeNull(); expect(target.querySelector('.error-card')).not.toBeNull();
+  live(1,'Some words more ',''); expect(caption()).toBeNull();
+  publish({state:'Idle'}); button('Dismiss').click(); await vi.waitFor(() => expect(target.querySelector('.error-card')).toBeNull());
+  expect(caption()).toBeNull();
+});
+it('puts the caption above the pill, or below it when the snapshot says so, and drags the window from it', async () => {
+  await render(); publish({generation:1,state:'Recording',started_at_ms:Date.now()}); live(1,'Above ','');
+  expect(caption()?.parentElement?.classList.contains('pill-region')).toBe(true);
+  expect(caption()?.nextElementSibling?.classList.contains('pill')).toBe(true);
+  publish({caption_below:true});
+  expect(target.querySelector('.pill-container.caption-below')).not.toBeNull();
+  expect(caption()?.parentElement?.classList.contains('caption-region')).toBe(true);
+  expect(target.querySelector('.pill-region .live-caption')).toBeNull();
+  caption()!.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));
+  expect(invoke).toHaveBeenCalledWith('overlay_start_drag');
 });

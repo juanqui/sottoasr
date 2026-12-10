@@ -211,6 +211,31 @@ it('keeps a saved microphone that is not connected and marks it unavailable', as
   expect(settingsStore.current.input_device).toBeNull();
 });
 
+it('turns the live transcript off, and says that AWS Transcribe then gets the audio while you speak', async () => {
+  await render(); button('Dictation').click(); flushSync();
+  const toggle = () => Array.from(target.querySelectorAll('label.setting-toggle')).find((label) => label.querySelector('strong')?.textContent === 'Live transcript')!;
+  expect(toggle().textContent).toContain('Show your words next to the recording pill while you speak, and paste sooner when you stop.');
+  expect(toggle().textContent).not.toContain('With AWS Transcribe');
+  const input = toggle().querySelector<HTMLInputElement>('input')!;
+  expect(input.checked).toBe(true);
+  input.click(); flushSync();
+  expect(settingsStore.current.live_transcript).toBe(false);
+  target.querySelector<HTMLInputElement>('input[name="speech-engine"][value="aws_transcribe"]')!.click(); flushSync();
+  expect(toggle().textContent).toContain('Show your words next to the recording pill while you speak, and paste sooner when you stop. With AWS Transcribe, SottoASR sends the audio while you speak.');
+});
+
+it('says in Advanced when the saved AWS Transcribe engine gets the audio', async () => {
+  vi.mocked(getSettings).mockResolvedValue({ ...createDefaultSettings(), speech_engine:'aws_transcribe', aws_transcribe:{ profile:'work', region:null, language:'en-US', vocabulary_name:null } });
+  await render(); button('Advanced').click(); flushSync();
+  expect(target.textContent).toContain('Speech recognition uses AWS Transcribe. SottoASR sends the audio to AWS while you dictate. If you cancel a recording, AWS already has the audio up to the moment you cancel. History and kept recordings stay on your Mac.');
+  // The text follows the saved settings, not the draft.
+  settingsStore.update('live_transcript', false); flushSync();
+  expect(target.textContent).toContain('SottoASR sends the audio to AWS while you dictate.');
+  button('Save').click(); await vi.waitFor(() => expect(settingsStore.saved?.live_transcript).toBe(false)); flushSync();
+  expect(target.textContent).toContain('Speech recognition uses AWS Transcribe. SottoASR sends each completed dictation to AWS. History and kept recordings stay on your Mac.');
+  expect(target.textContent).not.toContain('while you dictate');
+});
+
 it('blocks Save until AWS Transcribe has a profile, and says so when the window closes', async () => {
   await render(); button('Dictation').click(); flushSync();
   expect(target.querySelector('h3')?.textContent).toBe('Speech recognition');

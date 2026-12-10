@@ -13,6 +13,7 @@ Press a hotkey, speak, and text appears at your cursor. By default, speech recog
 - **Clipboard restore** -- after a paste, SottoASR puts back what you had copied, including images and files
 - **Menu bar app** -- lives in your system tray, no Dock icon, invisible when idle
 - **Recording overlay** -- floating pill with a real-time waveform and a timer
+- **Live transcript** -- while you speak, a caption next to the recording pill shows your words. With Cohere Transcribe 2.0 Nano (the default speech model) or AWS Transcribe, the text comes sooner after you stop. With a Parakeet model, the caption is a preview, and SottoASR transcribes the recorded file after the stop. On by default.
 - **Microphone selection** -- use the system default input or select a microphone in Settings
 - **Optional sound cues** -- short system sounds for start, stop, cancel, busy and error (off by default)
 - **Transcription history** -- browse, search, copy, export and delete past transcriptions, with optional retention periods
@@ -71,7 +72,7 @@ This produces `SottoASR.app` and a `.dmg` installer in `src-tauri/target/release
 |---|---|---|
 | `Cmd+Shift+Space` | Push-to-talk | Hold to record, release to transcribe and paste |
 | `Cmd+Shift+D` | Toggle | Press to start recording, press again to stop and paste |
-| `Escape` | -- | Cancel the current recording. Nothing is pasted. With the local engine, History keeps the transcript, marked as cancelled. With AWS Transcribe, SottoASR does not send the recording, and History keeps a cancelled entry without text. |
+| `Escape` | -- | Cancel the current recording. Nothing is pasted. With the local engine, History keeps the transcript, marked as cancelled. With AWS Transcribe and **Live transcript** off, SottoASR does not send the recording. With **Live transcript** on, AWS already has the audio up to the cancel, and SottoASR sends nothing more. With AWS Transcribe, History keeps a cancelled entry without text. |
 | `Cmd+Shift+,` | -- | Open Settings |
 
 You can change each shortcut in **Settings → General**. Push to talk, toggle and cancel can also have an alternate shortcut. SottoASR registers the cancel shortcut only while it records, so `Escape` works normally in other apps.
@@ -85,14 +86,17 @@ Hotkey pressed
   → cpal captures the selected or default microphone
     → (AI cleanup on this Mac) warm the resident cleanup model with fixed text
     → Disk worker writes a private WAV file and checkpoints it about once per second
+    → (Live transcript on) the speech engine transcribes the audio while you speak, and the overlay shows the words
 Stop
-  → Parakeet Ultra recognizes the full recording through CoreML (or Amazon Transcribe, if you selected it)
+  → Cohere Transcribe 2.0 Nano recognizes the rest of the audio, or the full recording, through CoreML (or Amazon Transcribe, if you selected it)
     → Optional acoustic vocabulary checks saved words against the audio
       → Exact replacements apply once
         → Optional cleanup processes bounded text windows in batches of up to 16 (on this Mac, or with Amazon Bedrock if you selected it)
           → Text is pasted at the cursor, or copied
             → History saves the transcript, then the WAV file is deleted
 ```
+
+With **Live transcript** on, the speech engine transcribes the recording while you speak, and a caption next to the pill shows the words. After the stop, only the end of the audio remains, so the text comes sooner. SottoASR never pastes text before the stop. It uses the live transcript only when the transcript is complete and the speech recognition settings did not change. Otherwise SottoASR recognizes the recorded file, as with the setting off. The WAV file stays the source of truth. With a Parakeet model, the caption is a preview, and SottoASR always recognizes the file.
 
 The frontend provides the recording overlay, transcription history, settings, onboarding, and the about and update windows. All audio capture and ASR inference happens in the backend. The frontend never touches audio data.
 
@@ -118,7 +122,7 @@ If the local engine reports a runtime problem, click **Repair cleanup runtime** 
 
 ## AWS Transcribe (optional)
 
-SottoASR transcribes on this Mac by default. If your Mac has little free memory, or you prefer a cloud service, you can use Amazon Transcribe instead. In this mode, SottoASR loads no speech model and no vocabulary model, and it sends the audio of each completed dictation to AWS with your own AWS account. On an M2 Pro, the system used about 600 MB less memory with AWS Transcribe than with Parakeet Ultra loaded and in use. AWS Transcribe is off until you turn it on.
+SottoASR transcribes on this Mac by default. If your Mac has little free memory, or you prefer a cloud service, you can use Amazon Transcribe instead. In this mode, SottoASR loads no speech model and no vocabulary model, and it sends the audio of each dictation to AWS with your own AWS account. On an M2 Pro, the system used about 600 MB less memory with AWS Transcribe than with Parakeet Ultra loaded and in use. AWS Transcribe is off until you turn it on.
 
 ### Setup
 
@@ -133,10 +137,11 @@ To go back, select **On this Mac** and click **Save**. SottoASR then loads Parak
 
 ### What SottoASR sends
 
-- After a recording ends, SottoASR sends the audio of that dictation as 16 kHz 16-bit PCM over TLS. The destination is the Amazon Transcribe streaming endpoint of the selected Region (`transcribestreaming.<region>.amazonaws.com`).
+- With **Live transcript** on, SottoASR sends the audio while you speak. With it off, SottoASR sends the audio of a dictation after the recording ends. In both cases, the audio is 16 kHz 16-bit PCM over TLS. The destination is the Amazon Transcribe streaming endpoint of the selected Region (`transcribestreaming.<region>.amazonaws.com`).
+- If the live request fails, SottoASR sends the recorded file after the stop. Then AWS receives that audio two times, and bills it two times.
 - When you reprocess a kept recording in History, SottoASR sends that recording.
 - **Test connection** sends one second of silence.
-- SottoASR does not send a cancelled recording. It deletes the recording, and History keeps a cancelled entry without text.
+- If you cancel a recording with **Live transcript** off, SottoASR does not send it. With **Live transcript** on, AWS already has the audio up to the moment of the cancel, and SottoASR sends nothing more. In both cases, SottoASR deletes the recording, and History keeps a cancelled entry without text.
 
 SottoASR stores no AWS credentials. The AWS SDK for Rust reads your AWS files when it signs a request. [SECURITY.md](SECURITY.md) lists each network request.
 
@@ -148,7 +153,7 @@ SottoASR stores no AWS credentials. The AWS SDK for Rust reads your AWS files wh
 ### Limits
 
 - One language. SottoASR does not use the automatic language identification of Amazon Transcribe.
-- The wait after a dictation is about a quarter of the length of the dictation, plus about 0.6 s. On a 150 s recording, Amazon Transcribe worked at 4.3 times real time.
+- With **Live transcript** off, the wait after a dictation is about a quarter of the length of the dictation, plus about 0.6 s. On a 150 s recording, Amazon Transcribe worked at 4.3 times real time. With **Live transcript** on, Amazon Transcribe receives the audio while you speak, so only the end of the audio remains after the stop.
 - Vocabulary assistance (**Words you use**) does not run, because it needs the local model. Exact replacements still run on this Mac. AI cleanup runs with the cleanup engine that you select. For names and terms, use a custom vocabulary in your AWS account.
 - AWS Transcribe needs an internet connection. If a request fails, SottoASR shows the error and keeps the recording. If the recording is 15 seconds or longer, you can reprocess it from History. For a shorter one, say the words again.
 - A new installation starts with the local engine, and its setup window downloads Parakeet Ultra (about 630 MB). You can select AWS Transcribe after the setup.
@@ -211,9 +216,11 @@ Settings has four tabs. A status area above the tabs shows the speech model and 
 | Tab | Contents |
 |---|---|
 | General | Keyboard shortcuts, **Launch at login**, **Check for updates** |
-| Dictation | **Speech recognition**, **Microphone**, **Sound cues**, **AI transcript cleanup** with its **Cleanup engine**, **Paste automatically**, **Restore clipboard**, **Return to the original app**, **Show recording overlay** |
+| Dictation | **Speech recognition**, **Microphone**, **Live transcript**, **Sound cues**, **AI transcript cleanup** with its **Cleanup engine**, **Paste automatically**, **Restore clipboard**, **Return to the original app**, **Show recording overlay** |
 | Vocabulary | **Words you use** (up to 100) and **Exact replacements** (up to 200) |
 | Advanced | **Keep transcripts** and **Keep recordings**, permission status, local models, and the AI cleanup strategy |
+
+**Live transcript** is on by default. It shows your words next to the recording pill while you speak, and pastes sooner when you stop. With **Show recording overlay** off, you see no caption, but the paste is still sooner. With AWS Transcribe, this setting also sends the audio while you speak. With the setting off, dictation works as in version 0.15.0.
 
 SottoASR validates settings when you click **Save**. If a value is not valid, nothing is saved and Settings shows the problem. If the settings file cannot be read, Settings offers **Back up and reset**. This keeps the unreadable file as a backup and starts again with the default settings.
 
@@ -264,7 +271,7 @@ Restart SottoASR after you grant access.
 
 ## Privacy
 
-By default, speech recognition and cleanup run on this Mac, and SottoASR sends no audio or transcript text over the network. If you turn on [AWS Transcribe](#aws-transcribe-optional), SottoASR sends the audio of each completed dictation to Amazon Transcribe. If you turn on [AWS Bedrock](#aws-bedrock-optional), SottoASR sends the parts of a dictation text that cleanup can change to Amazon Bedrock. Neither engine sends History. SottoASR also connects to GitHub for app updates and for the optional standalone Python, to Hugging Face for models, and to PyPI for the cleanup runtime. [SECURITY.md](SECURITY.md) lists each request and when it happens.
+By default, speech recognition and cleanup run on this Mac, and SottoASR sends no audio or transcript text over the network. If you turn on [AWS Transcribe](#aws-transcribe-optional), SottoASR sends the audio of each dictation to Amazon Transcribe. With **Live transcript** on, the audio goes while you speak, and AWS has the audio of a cancelled recording up to the cancel. With it off, the audio goes after the recording ends, and a cancelled recording is not sent. If you turn on [AWS Bedrock](#aws-bedrock-optional), SottoASR sends the parts of a dictation text that cleanup can change to Amazon Bedrock. Neither engine sends History. The live caption shows only in the recording overlay, and SottoASR does not write it to the log. SottoASR also connects to GitHub for app updates and for the optional standalone Python, to Hugging Face for models, and to PyPI for the cleanup runtime. [SECURITY.md](SECURITY.md) lists each request and when it happens.
 
 ## Tech Stack
 

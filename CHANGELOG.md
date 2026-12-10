@@ -2,6 +2,30 @@
 
 All notable changes to SottoASR are documented in this file.
 
+## [0.16.0] — 2026-12-10
+
+SottoASR transcribes a dictation while you speak. A caption next to the recording pill shows your words, and the text comes sooner after you stop.
+
+### Added
+- **Live transcript.** While you speak, a caption next to the recording pill shows your words, in at most three lines. Words that can still change are dimmer. The caption is above the pill, or below it when the pill is near the top of the display. It stays while SottoASR transcribes, cleans up and pastes, and goes away with the overlay. SottoASR never types or pastes the text into the app before you stop.
+- After you stop, the text comes sooner, because most of the audio is already transcribed. On an Apple M2 Pro with Cohere Transcribe 2.0 Nano, the text of a dictation of 4 minutes came 0.7 s after the stop. A transcription of the recorded file took 9.0 s. For a dictation of 52 s, the times were 1.0 s and 1.7 s. A dictation of 8 s has no gain (0.4 s and 0.3 s). With a Parakeet model, the caption is a preview, and SottoASR transcribes the recorded file after the stop.
+- The new setting **Live transcript** is in Settings → Dictation → Recording. It is on by default. With **Show recording overlay** off, you see no caption, but the text still comes sooner. With **Live transcript** off, dictation works as in v0.15.0. With the setting on, the overlay window is 80 points taller for the caption. The window takes mouse clicks also where the caption area is empty.
+- With AWS Transcribe and **Live transcript** on, the caption shows the partial results of Amazon Transcribe. In a check against the service, the text of a dictation of 30 s came 0.5 s after the stop. The request for the recorded file took 7.9 s. If you cancel, AWS already has the audio up to the moment of the cancel. SottoASR then sends nothing more, and History keeps a cancelled entry without text. If the live request fails, SottoASR sends the recorded file after the stop, as in v0.15.0. Then AWS receives that audio two times, and bills it two times. No new IAM permission is necessary.
+
+### Changed
+- A dictation that stops while the speech model loads now waits for the model, then transcribes and pastes as usual. The overlay shows "Loading speech model..." during the wait. Before, the dictation failed with "Speech model is still loading" and you had to reprocess the recording from History. The wait has a limit of 5 minutes. After that, the dictation fails as before and the recording is kept.
+- The overlay waveform moves at a steady speed. Each input level passes through the bars in small steps on every frame. Before, all bars jumped one position each time a level arrived, and the levels arrived at uneven intervals.
+- SottoASR measures the input level 30 times for each second of audio on every microphone. Before, the rate changed with the buffer size of the microphone.
+- With AWS Transcribe and **Live transcript** on, SottoASR sends the audio to Amazon Transcribe while you speak. Before, it sent the audio after the recording ended. A cancelled recording is now sent up to the moment of the cancel. With **Live transcript** off, SottoASR sends the audio after the recording ends, and it does not send a cancelled recording, as before. Settings → Dictation → Speech recognition says what SottoASR sends.
+- With Cohere Transcribe 2.0 Nano, SottoASR now resamples a recording to 16 kHz with its own resampler. Before, the speech bridge resampled the recording file. Thus the live transcript and the file give the same text. For a recording at 44.1 kHz or 48 kHz, the text can differ by a word from the text of v0.15.0.
+
+### Fixed
+- The overlay waveform bars are equally wide and equally spaced. Before, on a display that is not a Retina display, the bars had irregular gaps and blurred edges.
+
+### Infrastructure
+- `scripts/check-live-transcript.py` checks live transcription on the real speech model, without a microphone. It makes speech with `say` and sends it through the recording writer at the speed of a microphone. Then it compares the live transcript with the transcript of the recorded file. It needs the speech model that SottoASR downloaded, and downloads nothing. A full run takes about 20 minutes. `--quick` runs only the short fixtures.
+- A third checksum-guarded patch to the FluidAudio SDK, `patches/cohere-live-windows.patch`, makes three functions of `CoherePipeline.swift` public. Thus live transcription merges windows, makes text and cuts chunks with the SDK's own code. The build stops if the SDK changes that file.
+
 ## [0.15.0] — 2026-12-07
 
 **Cohere Transcribe 2.0 Nano** (CoreML / Apple Neural Engine, Apache-2.0) is now SottoASR's default local speech recognition model, replacing Parakeet Ultra with dramatically lower word error rates across English, Spanish, and 12 additional languages (14 languages total) and built-in filler removal.

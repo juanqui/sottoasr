@@ -1,0 +1,36 @@
+diff --git a/Sources/FluidAudio/ASR/Cohere/CoherePipeline.swift b/Sources/FluidAudio/ASR/Cohere/CoherePipeline.swift
+index 9e25c2c4..e4238edc 100644
+--- a/Sources/FluidAudio/ASR/Cohere/CoherePipeline.swift
++++ b/Sources/FluidAudio/ASR/Cohere/CoherePipeline.swift
+@@ -1,3 +1,4 @@
++// Modified by SottoASR contributors: three long-audio functions are public for incremental transcription.
+ import Accelerate
+ @preconcurrency import CoreML
+ import Foundation
+@@ -987,7 +988,7 @@ public actor CoherePipeline {
+ 
+     /// Start of the lowest-energy `windowSamples` window stepped through
+     /// `[from, to)`; the midpoint when the range is shorter than one window.
+-    static func quietestWindowStart(
++    public static func quietestWindowStart(
+         _ audio: [Float], from: Int, to: Int, windowSamples: Int
+     ) -> Int {
+         guard to - from > windowSamples, windowSamples > 0 else { return (from + to) / 2 }
+@@ -1030,7 +1031,7 @@ public actor CoherePipeline {
+     /// their sum is about the overlap's token count (~30 for dense speech). A
+     /// match whose cut would drop more than `windowTokens` tokens in total is
+     /// a chance repeat of a common phrase, not the seam, and is ignored.
+-    static func mergeTokenStreams(
++    public static func mergeTokenStreams(
+         prefix: [Int],
+         suffix: [Int],
+         windowTokens: Int = 48,
+@@ -1437,7 +1438,7 @@ public actor CoherePipeline {
+ 
+     // MARK: Detokenize with SentencePiece byte-fallback
+ 
+-    static func convertTokensToText(_ tokenIds: [Int], vocabulary: [Int: String]) -> String {
++    public static func convertTokensToText(_ tokenIds: [Int], vocabulary: [Int: String]) -> String {
+         guard !tokenIds.isEmpty else { return "" }
+         var out = ""
+         var byteBuf: [UInt8] = []

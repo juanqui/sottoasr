@@ -1,7 +1,7 @@
 # SottoASR — Architecture & Design Document
 
-- **Version:** 3.2
-- **Date:** 2026-11-20
+- **Version:** 3.4
+- **Date:** 2026-12-10
 - **Status:** Implemented
 - **Author:** juanqui + Claude
 
@@ -40,7 +40,7 @@ The application lives only in the macOS menu bar (no Dock icon, no main window).
 
 After Stop, the recording goes through ASR, optional acoustic vocabulary, exact replacements and optional AI cleanup. Then SottoASR pastes or copies the text, and only after that saves it in History. A private WAV file on disk holds each recording until History saves it, so an interrupted dictation can be recovered.
 
-This version of the document describes the system after the [review remediation](../specs/2026-11-19-review-remediation.md), the [change to Parakeet Ultra](../specs/2026-11-19-parakeet-ultra-default.md), the [optional AWS Transcribe engine](../specs/2026-11-20-aws-transcribe-cloud-mode.md) and the [optional AWS Bedrock cleanup engine](../specs/2026-11-20-bedrock-cleanup.md). The [September vocabulary/settings specification](../specs/2026-09-08-vocabulary-settings-performance.md) and the [batched stop-path specification](../specs/2026-09-13-batched-stop-path-correction.md) give the details of vocabulary and cleanup.
+This version of the document describes the system after the [review remediation](../specs/2026-11-19-review-remediation.md), the [change to Parakeet Ultra](../specs/2026-11-19-parakeet-ultra-default.md), the [optional AWS Transcribe engine](../specs/2026-11-20-aws-transcribe-cloud-mode.md), the [optional AWS Bedrock cleanup engine](../specs/2026-11-20-bedrock-cleanup.md) and [live transcription](../specs/2026-12-09-live-transcription.md). The [September vocabulary/settings specification](../specs/2026-09-08-vocabulary-settings-performance.md) and the [batched stop-path specification](../specs/2026-09-13-batched-stop-path-correction.md) give the details of vocabulary and cleanup.
 
 ---
 
@@ -175,7 +175,7 @@ flowchart TB
 | ASR (default) | `fluidaudio-rs` (vendored) | FluidAudio 0.18.3 | Swift bridge to FluidAudio on CoreML |
 | ASR (optional) | `parakeet-rs` | 0.3 | Parakeet TDT inference via ONNX Runtime (`asr-parakeet`) |
 | Audio capture | `cpal` | 0.16 | Microphone input |
-| Resampling | `rubato` | 0.16 | Resample to 16 kHz, for AWS Transcribe and `asr-parakeet` |
+| Resampling | `rubato` | 0.16 | Resample to 16 kHz, for live transcription, AWS Transcribe, the recording file of Cohere Transcribe 2.0 Nano and `asr-parakeet` |
 | Cloud speech (optional) | `aws-config`, `aws-sdk-transcribestreaming` | 1.13 / 1.129 | AWS profiles and credentials for both cloud engines, the Amazon Transcribe streaming client |
 | Cloud cleanup (optional) | `aws-sdk-bedrockruntime` | 1.157 | The Amazon Bedrock runtime client (Converse API) |
 | HTTPS for the AWS SDK | `aws-smithy-http-client` | 1.5 | rustls with the `ring` provider, which the app already links |
@@ -308,7 +308,7 @@ stateDiagram-v2
 
 A start request while the state is `Transcribing`, `CleaningUp` or `Pasting` does not start a recording. The pipeline emits `hotkey-busy`, and the overlay shows "Still working. Try again in a moment." for 1.5 s. Recovery reprocessing holds the app in `Transcribing`, so a dictation cannot start during it.
 
-`set_state` and `get_state` recover a poisoned lock. The settings that hot paths read (`show_overlay`, `sound_cues`, `input_device`) have atomic mirrors in `AppState`. `update_settings` updates the mirrors after a successful save.
+`set_state` and `get_state` recover a poisoned lock. The settings that hot paths read (`show_overlay`, `sound_cues`, `input_device`, `live_transcript`) have atomic mirrors in `AppState`. `update_settings` updates the mirrors after a successful save.
 
 ---
 
@@ -346,6 +346,7 @@ A start request while the state is `Transcribing`, `CleaningUp` or `Pasting` doe
 | `recording-started`, `recording-stopped`, `recording-cancelled` | A recording starts, stops or is cancelled |
 | `recording-time-warning` | One minute before the 20-minute limit |
 | `audio-level` | About 30 times a second during a recording |
+| `live-transcript` | During a recording with `live_transcript` on, each time the live text changes. Only the overlay window receives it. The payload is `{ generation, stable, volatile }`, with at most the last 600 characters. |
 | `hotkey-busy` | A start request arrives while a dictation is still processed |
 | `recording-error`, `transcription-error`, `paste-error`, `history-save-error` | The pipeline reports a `Failure` of that kind |
 | `llm-cleanup-status` | The cleanup outcome of a dictation is known |
@@ -373,6 +374,7 @@ A start request while the state is `Transcribing`, `CleaningUp` or `Pasting` doe
 | `open_settings_shortcut` | `CommandOrControl+Shift+Comma` | Opens Settings |
 | `*_shortcut_alt` | none | Alternates for push to talk, toggle and cancel |
 | `show_overlay` | `true` | Show the recording pill |
+| `live_transcript` | `true` | Transcribe during the recording, and show the caption next to the pill |
 | `auto_paste` | `true` | Paste, or only copy when off |
 | `restore_clipboard` | `true` | Restore the previous clipboard after a paste |
 | `restore_focus_before_paste` | `true` | Paste into the app that was in front at the start |
@@ -412,6 +414,8 @@ The model no longer has `model_path`, `language` or `max_history`. `persist_sett
 **`ModelStatus`** has `engine`, `initializing`, `error`, `downloaded`, `loaded`, `path`, `name`, `size_bytes`, `integrity_warning`, `notice` and `previous_model`. `engine` is `local` or `aws_transcribe`. In cloud mode, `name` is "AWS Transcribe", `loaded` and `downloaded` are true, `path` is none, and `notice` is "SottoASR sends each dictation to Amazon Transcribe in (region) with the AWS profile (name)." In local mode, the warning is set when a speech model file that was already on disk differs from the manifest. `name` is "Parakeet Ultra (CoreML)" or "Parakeet TDT v3 (CoreML)", and `path` is the folder of the loaded model. `notice` is set while Parakeet Ultra is prepared in the background, and after a fallback to Parakeet TDT v3. `previous_model` (`name`, `size_bytes`) is set while Parakeet TDT v3 is still on disk and Parakeet Ultra is loaded with no file mismatch; the model dashboard then offers to delete it.
 
 **`LlmStatus`** (`get_llm_status`, `prepare_llm_model`, `repair_llm_runtime`) has `enabled`, `busy`, `available`, `unavailable_reason`, `downloaded`, `downloading`, `preparing`, `setup_error`, `loaded`, `model_name`, `model_url`, `download_size_mb`, `model_path`, `last_cleanup_status`, `engine`, `notice` and `cloud_error`. The fields before `engine` keep their meaning in both modes. Their model fields describe the local model, because the Settings window prepares and removes the local model in both modes. Thus `loaded` is true only for a registered sidecar process. `engine` is the saved cleanup engine, `local` or `aws_bedrock`. In Amazon Bedrock mode, `notice` is "SottoASR sends dictation text to Amazon Bedrock in (region) with the AWS profile (name). The model is (model)." `cloud_error` then says why no request can be made, for example "Choose an AWS profile for AWS Bedrock in Settings." In local mode, both are none.
+
+**`OverlaySnapshot`** (`commands/overlay.rs`) is the overlay state that `overlay-state` sends: `revision`, `generation`, `state`, `started_at_ms`, `loading_model`, `caption_below` and `error`. `caption_below` is true when the caption goes below the pill, because the window has no room above it.
 
 ---
 
@@ -454,7 +458,7 @@ The toggle shortcut stops the recording when the state is Recording. Otherwise i
 
 The cancel shortcut (default `Escape`) is registered when a recording starts and unregistered when it stops or is cancelled. Thus `Escape` works normally in other apps.
 
-Cancel pastes nothing. With the local engine, the pipeline still transcribes the recording and saves it in History as cancelled. In cloud mode, the pipeline does not send the recording: History keeps a cancelled entry without text, and the WAV is deleted ([Cloud Speech Engine](#cloud-speech-engine-aws-transcribe)). A cancelled recording that is too short to transcribe leaves an empty cancelled entry.
+Cancel pastes nothing. With the local engine, the pipeline still transcribes the recording and saves it in History as cancelled. In cloud mode with `live_transcript` off, the pipeline does not send the recording. With `live_transcript` on, AWS already has the audio up to the cancel, and the pipeline sends nothing more. In cloud mode, History keeps a cancelled entry without text, and the WAV is deleted ([Cloud Speech Engine](#cloud-speech-engine-aws-transcribe)). A cancelled recording that is too short to transcribe leaves an empty cancelled entry.
 
 ### Generations
 
@@ -476,7 +480,9 @@ flowchart LR
     CPAL -->|"mono f32 at the device rate"| Q["Bounded queue"]
     Q --> W["Disk writer (audio/recovery.rs)"]
     W -->|"checkpoint every 1 s"| WAV["recordings/sotto_ID.wav"]
-    WAV -->|"on stop"| ASR["ASR"]
+    W -->|"each written chunk, Live transcript on"| TAP["Audio tap, at most 10 s"]
+    TAP --> LIVE["Live transcription (asr/live.rs)"]
+    WAV -->|"on stop, when no live transcript is used"| ASR["ASR"]
 ```
 
 ### Device Selection
@@ -503,6 +509,10 @@ The disk writer is the only code that touches the disk. Audio callbacks only put
 
 Files are mono 32-bit float at the device sample rate. The folder has mode 0700 and each file 0600, opened with `O_NOFOLLOW`. A symlinked folder is refused.
 
+### Audio Tap
+
+With `live_transcript` on, capture opens an `AudioTap` (`audio/recovery.rs`) for the recording. The disk writer moves each chunk into the tap after it wrote the chunk to the WAV file. The live transcription reads the tap ([Live Transcription](#live-transcription)). The tap holds at most 10 s of audio. If the live transcription falls more than 10 s behind, the tap closes. The recording continues, and the pipeline transcribes the file after the stop.
+
 ### Stall Watchdog
 
 For a live device, the writer reports a capture error once when no chunk arrives for 5 s before the first chunk, or for 2 s after it. The watchdog uses a monotonic clock that does not advance while the Mac sleeps. Mock backends in tests have no watchdog. A capture error marks the dictation as interrupted: the WAV is kept and nothing is pasted.
@@ -513,7 +523,9 @@ The writer records whether any sample was not zero. If a recording has at least 
 
 ### Audio Level Metering
 
-The capture callback computes an input level and the overlay receives it about 30 times a second as `audio-level`. The overlay draws the waveform on a canvas with a ring buffer and rolling-window normalization.
+The capture callback computes one RMS level for each 1/30 s of audio, for every size of device buffer. The overlay receives each level as `audio-level`.
+
+The overlay keeps the last 150 levels in a ring buffer and draws the waveform on a canvas. The bars do not move. Each bar shows the level at its own distance behind a position that follows the newest level on every frame. Thus the levels pass through the bars at a steady speed, although they arrive in uneven steps. The bars and the gaps between them are whole device pixels, and the canvas element has the size of its own pixels. As a result, the bars are equally wide and equally spaced on 1× and 2× displays. The height scale follows the loudest level of the last 5 s. Frames run only while a level still moves. With Reduce Motion, the overlay shows a steady row of dots.
 
 ### Sound Cues
 
@@ -563,7 +575,7 @@ Earlier versions used Parakeet TDT v3. `asr/model.rs` decides which verified spe
 
 `is_model_available` is true when the files of either model are present, so an existing installation does not see onboarding again. The app never downloads Parakeet TDT v3 again. It only verifies and loads it.
 
-With an upgrade pending, `init_asr` starts the upgrade in the background and returns. The upgrade downloads and verifies Parakeet Ultra without progress events. Then it waits until the app is Idle, checking twice a second for at most 10 minutes, and reloads the engine with Parakeet Ultra. During the reload, a dictation that stops gets the "still loading" message and keeps its recording. While Parakeet TDT v3 serves, Settings shows "Ready" and the `notice`.
+With an upgrade pending, `init_asr` starts the upgrade in the background and returns. The upgrade downloads and verifies Parakeet Ultra without progress events. Then it waits until the app is Idle, checking twice a second for at most 10 minutes, and reloads the engine with Parakeet Ultra. A dictation that stops during the reload waits for it, then gets its transcript. While Parakeet TDT v3 serves, Settings shows "Ready" and the `notice`.
 
 `parakeet-tdt-0.6b-v3/` and the older `parakeet-tdt-0.6b-v3-coreml/` stay on disk until the user deletes them. The first is the fallback when CoreML cannot load Parakeet Ultra; nothing reads the second. An older app version still loads its `parakeet-tdt-0.6b-v3/` folder and ignores `parakeet-ultra/`. During the change the cache holds both speech models (483 MB and 632 MB), and peak resident memory rises by about 157 MiB (487 to 644 MiB in the LibriSpeech run).
 
@@ -571,14 +583,36 @@ With an upgrade pending, `init_asr` starts the upgrade in the background and ret
 
 ### Transcription Flow
 
-`pipeline::transcribe_with_deadline` runs every transcription, including recovery reprocessing:
+`pipeline::transcribe_with_deadline` runs every transcription of a file, including recovery reprocessing. A live transcript that the pipeline uses does not go through it ([Live Transcription](#live-transcription)).
 
-1. If the model is loading, fail at once with "Speech model is still loading; your recording was kept." If loading finished with an error, fail with that error and "Your recording was kept."
-2. If an earlier call missed its deadline and still holds the engine, fail at once with a message to quit and reopen SottoASR.
-3. Otherwise call the engine with a deadline of 60 s plus half the recording length.
-4. If the deadline passes, set `asr_stuck` and fail. The blocking call cannot be stopped. It clears `asr_stuck` when it returns.
+1. If an earlier call missed its deadline and still holds the engine, fail at once with a message to quit and reopen SottoASR.
+2. If the model loads, or downloads before its load, wait for it. The wait checks 20 times a second, for at most 5 minutes. In the dictation pipeline, the overlay shows "Loading speech model..." during the wait. After 5 minutes, fail with "Speech model is still loading; your recording was kept."
+3. If the load failed, fail at once with that error and "Your recording was kept." If nothing loads the model, fail at once with "Speech model is not loaded; your recording was kept. Open Settings to load it."
+4. Otherwise call the engine with a deadline of 60 s plus half the recording length.
+5. If the deadline passes, set `asr_stuck` and fail. The blocking call cannot be stopped. It clears `asr_stuck` when it returns.
 
 In every case the audio is kept and the state returns to Idle.
+
+### Live Transcription
+
+With `live_transcript` on, `pipeline::start_live` starts a live task when a recording starts (`asr/live.rs`, `live_job`). It starts only when the speech model is loaded and the engine is not stuck. The task calls `AsrEngine::live`. The engine reads the audio tap and resamples the audio to 16 kHz with `Resampler16k`. A live task belongs to one recording (its generation) and one engine session. A model reload, a change of the speech engine or a new recording ends it.
+
+**Windows.** The local engine runs `run_windows`. It decodes the windows that the long-audio path of the model decodes after the stop, with the same model, while the audio arrives. No second model loads. For Cohere Transcribe 2.0 Nano, the windows are 35 s long and start every 30 s. The SDK's own function merges them on the 5 s overlap. For Japanese and Chinese, the first window is up to 35 s long. Then the chunks are at most 20 s long, and they end at the quietest point (the SDK's rule). The engine uses `live_begin`, `live_decode` and `live_cut` of the [bridge](../../src-tauri/vendor/fluidaudio-rs/README.md).
+
+**Preview passes.** Between complete windows, the task decodes the newest seconds of audio again (about 6 s) for the caption. A preview pass starts when speech arrived, and also after 4 s of audio without a pass. Two passes are at least 400 ms apart, and the passes leave the engine free for more than half of the time. Each update goes to the overlay as `live-transcript`, with the stable text and the volatile text.
+
+**Use of the live transcript.** At the stop, `pipeline::live_result` waits up to 15 s (`LIVE_FINISH_WAIT`) for the task. It uses the live transcript only when all of these conditions are true:
+
+- The task ended without an error within 15 s of the stop.
+- The task received every sample of the recording.
+- The language and the transcript mode did not change during the recording.
+- The engine gives the same text for the file. Cohere Transcribe 2.0 Nano and AWS Transcribe do.
+
+Otherwise `pipeline::complete` transcribes the WAV file, as with the setting off. The WAV file stays the source of truth. No transcript text goes to the log.
+
+**Parakeet models.** SottoASR uses Parakeet Ultra and Parakeet TDT v3 only until Cohere Transcribe 2.0 Nano is downloaded, or when it does not load. Their live text is a preview for the caption: 15 s windows without the vocabulary boost. Their transcript always comes from the file, with the vocabulary boost. The `asr-parakeet` (ONNX) build has no live transcription.
+
+**The file path of Cohere Transcribe 2.0 Nano.** Both paths must give the same text at every microphone rate. Thus the file path now resamples the WAV in Rust (`audio::wav::read_at_16k`, `Resampler16k`). It gives the samples to the bridge (`FluidAudio::transcribe_samples`). Before, the Swift bridge resampled the file with the SDK's `AudioConverter`. Parakeet models still read the file in the bridge.
 
 ### Vocabulary
 
@@ -617,13 +651,17 @@ Each task reads the settings when it has the lock, so two fast changes end in th
 
 The request goes over TLS to `transcribestreaming.<region>.amazonaws.com`, with the IAM action `transcribe:StartStreamTranscription`. The engine builds the SDK client at the first request and keeps it. The request has its own time limit, shorter than the deadline of the pipeline, so it ends with its own error and releases the engine. If the request fails before the first result because of a connection error, the engine sends it once more. It does not retry service errors or credential errors.
 
-The audio goes after the recording ends, not while the user speaks. Thus a recording that the user cancels never leaves the Mac. The cost is the wait: on a 150 s recording the service worked at 4.3 times real time, so the wait after a dictation is about a quarter of its length, plus about 0.6 s.
+With `live_transcript` off, the audio goes after the recording ends, not while the user speaks. Thus a recording that the user cancels never leaves the Mac. The cost is the wait: on a 150 s recording the service worked at 4.3 times real time. Thus the wait after a dictation is about a quarter of its length, plus about 0.6 s.
+
+**Live request.** With `live_transcript` on, `TranscribeEngine::live` opens one `StartStreamTranscription` request when the recording starts (`live_request`). `pump_live_audio` sends the audio of the tap while the user speaks, as 16 kHz 16-bit PCM in events of 100 ms. The endpoint, the IAM action, the profile and the Region are the same as for the file. Partial results are the volatile words of the caption. Partial-result stabilization is off. At the stop, the engine sends 750 ms of silence and ends the audio. The final results are the transcript. Thus, after the stop, only the end of the audio remains. No new IAM permission is necessary.
+
+If the live request fails, the pipeline sends the recorded file after the stop, as with the setting off. The causes are no connection, a service error, or a closed tap. Then AWS receives that audio two times, and bills it two times. With the setting on, Settings → Dictation → Speech recognition shows two texts. They say that SottoASR sends the audio while the user dictates, and that AWS has the audio up to a cancel.
 
 **Credentials.** SottoASR stores no AWS credentials. `aws::sdk_config` gives the SDK a `ProfileFileCredentialsProvider` that reads the selected profile only: no environment variables, no instance metadata. The SDK resolves static keys, IAM Identity Center, `credential_process` and assumed roles, and signs the request. A `credential_process` command runs through `/bin/sh` with the environment of the app. An app that Finder starts does not have the `PATH` of the shell, so the command needs its full path. Logs name the profile and the Region, never a key or a token.
 
 **Errors.** One function maps each SDK error to a sentence for the user, for example "AWS profile (name) cannot use Amazon Transcribe. It needs the permission transcribe:StartStreamTranscription." The pipeline shows the text and keeps the recording, as for a local failure. Section 4.6 of the specification lists each text.
 
-**Cancel.** In cloud mode, `pipeline::complete` does not transcribe a cancelled recording. `save_cancelled` writes a cancelled History entry without text, and the WAV is deleted after History saved the entry. In local mode, a cancelled recording is transcribed and History keeps the text, as before.
+**Cancel.** In cloud mode, `pipeline::complete` does not transcribe a cancelled recording. `save_cancelled` writes a cancelled History entry without text, and the WAV is deleted after History saved the entry. With `live_transcript` off, the recording never leaves the Mac. With `live_transcript` on, AWS already has the audio up to the cancel. The pipeline ends the live request at the cancel and sends nothing more. In local mode, a cancelled recording gets its transcript and History keeps the text, as before.
 
 **Commands.** `get_aws_transcribe_options` returns the profiles (name and Region), a profile load error, the Regions (code and name) and the language codes. `test_aws_transcribe(options)` sends one second of silence with the values in the Settings window, before Save, through a new client. It returns the Region and the time, or the error text. It does not touch the installed engine.
 
@@ -757,14 +795,14 @@ If `restore_clipboard` is off, or in copy-only mode, the transcript is a normal 
 
 ### Design
 
-The overlay is a borderless, transparent, always-on-top pill. `precreate_overlay` creates it hidden at startup (300 × 110 points), so that the first recording does not take focus. `tauri-nspanel` converts it to an NSPanel with the `NonactivatingPanel` style mask and the floating level. A click on the pill or on its error card does not activate SottoASR. An error card does not take keyboard focus when it appears, so typing continues to go to the app of the user. The overlay window accepts the first click, so a click on a button works at once. A click on the card can give it keyboard focus. The user can drag the pill. SottoASR saves its position in `overlay_positions.json`.
+The overlay is a borderless, transparent, always-on-top pill. `precreate_overlay` creates it hidden at startup, so that the first recording does not take focus. Each time the overlay shows, it gets its frame: 300 × 110 points, or 300 × 190 points with `live_transcript` on. `tauri-nspanel` converts it to an NSPanel with the `NonactivatingPanel` style mask and the floating level. A click on the pill or on its error card does not activate SottoASR. An error card does not take keyboard focus when it appears, so typing continues to go to the app of the user. The overlay window accepts the first click, so a click on a button works at once. A click on the card can give it keyboard focus. The user can drag the pill. SottoASR saves its position in `overlay_positions.json`.
 
 ### States
 
 | Phase | Content |
 |---|---|
 | Recording | Waveform, timer, Stop button and Cancel button. A banner shows "Recording stops in M:SS" during the last minute. |
-| Transcribing | "Transcribing..." |
+| Transcribing | "Transcribing...", or "Loading speech model..." while the dictation waits for the model |
 | Cleaning up | "Cleaning up...". After 5 s it says that cleanup takes longer than usual. |
 | Cleanup result | A badge: "Cleaned", "Original kept", "Cleanup unavailable", "Cleanup failed", "Cleanup timed out" and more. It stays 800 ms for an applied result and 2,000 ms for a failure. |
 | Busy | "Still working. Try again in a moment." for 1.5 s |
@@ -773,6 +811,12 @@ The overlay is a borderless, transparent, always-on-top pill. `precreate_overlay
 The error card stays until the user dismisses it or starts a new recording. It shows even when `show_overlay` is off. `show_overlay` reads the atomic mirror in `AppState`, so a busy settings lock cannot hide the pill.
 
 The overlay pill keeps its own dark palette, because it floats over arbitrary content. The other windows follow the system appearance through `prefers-color-scheme`.
+
+### Live Caption
+
+With `live_transcript` on, the window has the 110-point region of the pill and 80 points for the caption (`hotkeys/manager.rs`: `PILL_REGION_HEIGHT`, `CAPTION_HEIGHT`, `OVERLAY_HEIGHT`). The caption is above the pill. When the window has no room above the pill on the display, the caption goes below it (`overlay_frame`). A saved position stays the origin of the pill region, so it keeps its meaning on both sides (`pill_origin`). `OverlaySnapshot.caption_below` tells the webview the side.
+
+`live-caption.svelte` shows the words of the `live-transcript` event in at most three lines. Volatile words, which the next update can change, are dimmer. The caption stays while SottoASR transcribes, cleans up and pastes, and goes away with the overlay. The text is never typed or pasted into the target app before the stop. With `show_overlay` off, the backend sends no caption, but the live transcript still makes the paste sooner. The window takes mouse clicks in its whole frame, also where the caption area is empty.
 
 ---
 
@@ -881,7 +925,8 @@ The History window (680 × 760) shows 50 entries per page, newest first, with a 
 
 | Scenario | Handling |
 |----------|----------|
-| Model still loading | Fails at once. The recording is kept. |
+| Model still loading | The dictation waits for the model, for at most 5 minutes, then continues. After 5 minutes it fails and the recording is kept. |
+| Model not loaded and nothing loads it | Fails at once. The recording is kept. |
 | Transcription exceeds its deadline | Recording kept. Later dictations fail at once until the stuck call returns. |
 | Freshly downloaded model file fails the manifest | Error. The files are kept and nothing loads. |
 | Existing model file differs from the manifest | Loads with a warning. Settings offers a confirmed re-download. |
@@ -895,6 +940,11 @@ The History window (680 × 760) shows 50 entries per page, newest first, with a 
 | AWS Transcribe request fails (credentials, permission, Region, connection, time limit) | The error text names the cause. The recording is kept for recovery. |
 | Start in cloud mode without a local model on disk | No onboarding and no download. Dictation works. |
 | Switch to cloud mode during a local model load | The load finishes, then the engine change drops the model |
+| Live transcription falls more than 10 s behind the recording | The audio tap closes. The recording continues, and the file is transcribed after the stop. |
+| Live transcription fails, or does not end within 15 s of the stop | The file is transcribed |
+| Model reload or speech engine change during a recording | The live task ends. The file is transcribed after the stop. |
+| Language or transcript mode changes during a recording | The file is transcribed |
+| AWS Transcribe live request fails | The recorded file is sent after the stop. AWS receives and bills that audio two times. |
 
 ### Paste Issues
 
@@ -951,13 +1001,15 @@ sottoasr/
 ├── *.html                          # Vite page entries: index, overlay, history, settings,
 │                                   # onboarding, about, update
 ├── src/                            # Svelte frontend: entry scripts and src/lib/
+│   └── lib/components/live-caption.svelte  # The live caption of the overlay
 ├── src-tauri/
 │   ├── src/                        # Rust backend
 │   │   ├── pipeline.rs             # The only dictation pipeline
 │   │   ├── hotkeys/manager.rs      # Shortcuts, overlay panel, TauriEvents adapter
 │   │   ├── audio/                  # Capture, WAV writer, cues, resampling
 │   │   ├── asr/                    # Engines, model preparation, integrity
-│   │   │   └── aws_transcribe.rs   # AWS Transcribe engine (optional, cloud)
+│   │   │   ├── live.rs             # Live transcription: windows, preview passes, the task of one recording
+│   │   │   └── aws_transcribe.rs   # AWS Transcribe engine (optional, cloud), with the live request
 │   │   ├── aws/                    # Shared AWS code: profile list, SDK configuration, error reading
 │   │   ├── paste/                  # Paste, pasteboard snapshot and restore
 │   │   ├── llm/                    # Cleanup backends, download, planner, validation
@@ -969,9 +1021,11 @@ sottoasr/
 │   │   └── state.rs, models.rs, persistence.rs, dictionary.rs, process.rs, relaunch.rs
 │   ├── sidecar/                    # llm_cleanup.py, requirements.in, requirements.lock
 │   ├── vendor/fluidaudio-rs/       # Swift bridge, patches, model-manifest.json
+│   │   └── patches/cohere-live-windows.patch  # Makes three Cohere long-audio functions public
 │   ├── capabilities/               # default.json, history.json, settings-close.json
 │   └── .cargo/                     # config.toml (linker), audit.toml
 ├── scripts/                        # ci-checks.sh, pre-release-check.sh, probes, tests
+│   └── check-live-transcript.py    # Live transcript check on the real speech model
 └── docs/designs/architecture.md    # This document
 ```
 
@@ -992,6 +1046,7 @@ sottoasr/
 | Cleanup | The lock and the sidecar pins agree. Every lock entry has a hash, and the install requires hashes. A drifted runtime is stale. Repair replaces a runtime whose interpreter link is broken. A stalled download fails after the stall limit. Dispatch stops on a transport failure and on the budget. Repeated number words stay. |
 | AWS Transcribe | Settings defaults and rules, the profile list from sample files, the audio source, the error text from built SDK errors, the engine selection and change, cancel in cloud mode. No test calls AWS. |
 | AWS Bedrock | Settings defaults and rules, each inference profile route, the prompt hash and the request text, each answer and each error text from built Converse outputs and SDK errors, the engine selection with stand-in backends, the save hook. No test calls AWS. |
+| Live transcription | The windows of the live plans are the windows of the batch path for every length. Previews wait for audio that no window covers. The tap gets the audio of the file in order, and a reader that falls behind loses the tap. The pipeline delivers a live transcript without a transcription of the file, and transcribes the file when the live transcript cannot be used. A cloud cancel, a new engine and a new recording stop a live task. |
 
 ### Other Tests
 
@@ -1002,9 +1057,10 @@ sottoasr/
 | Scripts | `python3 -m unittest discover -s scripts -p 'test_*.py'` | Workflow pins and secret scopes, the release target check |
 | ONNX backend | `cargo test --no-default-features --features custom-protocol,asr-parakeet --lib audio::resample` | Resampler output length and tail at 48 kHz to 16 kHz |
 | Swift bridge (manual) | `python3 scripts/check-asr-cache.py`, `python3 scripts/check-vocabulary-cache.py` | Loaders keep every file after a failed load or download; model URLs use the pinned commits |
+| Live transcript (manual) | `python3 scripts/check-live-transcript.py` (`--quick` for the short fixtures) | On the real speech model, the live transcript equals the transcript of the recorded file at each sample rate. The full run takes about 20 minutes. |
 | Configuration | `bash scripts/ci-checks.sh` | Versions, capabilities, command registration, changelog, website badge |
 
-PR CI (`.github/workflows/ci.yml`) runs all of these except the Swift bridge probes, and also `cargo clippy --all-targets -- -D warnings`, `cargo audit` with the `zip` check, `npm audit --omit=dev`, and an unsigned bundle build. `scripts/pre-release-check.sh` runs the same steps locally.
+PR CI (`.github/workflows/ci.yml`) runs all of these except the Swift bridge probes and the live transcript check. It also runs `cargo clippy --all-targets -- -D warnings`, `cargo audit` with the `zip` check, `npm audit --omit=dev`, and an unsigned bundle build. `scripts/pre-release-check.sh` runs the same steps locally.
 
 ### Manual Testing Checklist
 
@@ -1012,6 +1068,7 @@ PR CI (`.github/workflows/ci.yml`) runs all of these except the Swift bridge pro
 - [ ] Toggle hotkey starts recording on first press, stops on second press
 - [ ] Escape cancels recording without pasting, and History shows a cancelled entry
 - [ ] Overlay pill appears during recording with waveform animation
+- [ ] With **Live transcript** on, the caption shows the words next to the pill, and nothing is pasted before the stop. Near the top of the display, the caption is below the pill.
 - [ ] Overlay does not steal focus from target application
 - [ ] A selected microphone that is unplugged before start gives an error
 - [ ] Unplugging the microphone during recording interrupts the dictation and keeps the audio
@@ -1022,7 +1079,7 @@ PR CI (`.github/workflows/ci.yml`) runs all of these except the Swift bridge pro
 - [ ] Microphone and Accessibility prompts appear in onboarding
 - [ ] App does not appear in Dock (LSUIElement)
 - [ ] Paste works in: Terminal, VS Code, Chrome, Safari, Slack, Notes
-- [ ] With AWS Transcribe selected, **Test connection** answers, a dictation is transcribed, and a cancelled recording is not sent
+- [ ] With AWS Transcribe selected, **Test connection** answers, and a dictation is transcribed with **Live transcript** on and off. With the setting off, a cancelled recording is not sent.
 - [ ] With AWS Bedrock selected, **Test connection** answers for each model, a dictation is cleaned, and no cleanup sidecar starts
 
 A development build shares the data folder and the global shortcuts of an installed SottoASR. Quit the installed app before manual tests.
@@ -1034,7 +1091,8 @@ A development build shares the data folder and the global shortcuts of an instal
 ### Privacy
 
 - **Local by default.** In the default configuration, SottoASR sends no recordings or transcript text over the network. Speech recognition runs in the app process. The cleanup sidecar runs with the Hugging Face offline mode on.
-- **Optional cloud speech engine.** Only with AWS Transcribe selected, the Rust code sends audio over TLS to the Amazon Transcribe streaming endpoint of the selected Region: the audio of each completed dictation after the recording ends, a kept recording that the user recovers, and one second of silence for a connection test. It never sends a cancelled recording or History to Amazon Transcribe. By default, AWS can keep the audio to improve its services, unless an AWS Organizations opt-out policy applies. The Settings notice says so.
+- **Optional cloud speech engine.** Only with AWS Transcribe selected, the Rust code sends audio over TLS to the Amazon Transcribe streaming endpoint of the Region. It sends the audio of each dictation, a kept recording that the user recovers, and one second of silence for a connection test. With `live_transcript` on, the audio goes while the user speaks, and a cancelled recording was sent up to the cancel. If the live request fails, the file goes after the stop, so AWS receives that audio two times. With `live_transcript` off, the audio goes after the recording ends, and a cancelled recording is never sent. It never sends History to Amazon Transcribe. By default, AWS can keep the audio to improve its services, unless an AWS Organizations opt-out policy applies. The Settings notice says so.
+- **Live caption.** The caption shows the live text on screen, next to the pill. The text goes only to the overlay window, with at most the last 600 characters: the adapter sends the event to that window, and no other window listens for it. The live transcription writes no transcript text to the log or to disk.
 - **Optional cloud cleanup engine.** Only with cleanup on and Amazon Bedrock selected, the Rust code sends text over TLS to the Amazon Bedrock runtime endpoint of the selected Region (`bedrock-runtime.<region>.amazonaws.com`, action `bedrock:InvokeModel`). It sends the windows of a dictation text that can change, after the dictation ends, and the same for a recording that the user reprocesses. A connection test sends one fixed sentence. It never sends audio, History, vocabulary words, replacement rules, a cancelled recording, or a text with nothing to clean. AWS processes the text in the geography of the inference profile, or in any commercial Region for a global profile. Settings shows which.
 - **Data use by Amazon Bedrock.** Model providers have no access to the prompts and the completions. For OpenAI models such as GPT-6.2 Sol, Amazon Bedrock keeps traffic that its classifier flags for up to 30 days, for automated abuse detection. The Settings notice says so for GPT-6.2 Sol. AWS bills the input and output tokens.
 - **What comes back from Amazon Bedrock.** A proposal. The validator authorizes deletions only, and the delivered text is rebuilt from the source bytes. A model that follows an instruction in the dictation cannot put its answer into the text.
@@ -1080,7 +1138,9 @@ A development build shares the data folder and the global shortcuts of an instal
 | Bundle size | <15 MB (without model) | Built .app size |
 | Speech model size | 632 MB | Parakeet Ultra CoreML bundles (`model-manifest.json`) |
 
-The paste path waits 30 ms after the clipboard write and 50 ms after `Cmd+V`. It waits for activation only when the target app is not in front. With AWS Transcribe, the wait after a dictation is about a quarter of its length, plus about 0.6 s. With AWS Bedrock, one cleanup window took a median of about 0.7 s with Claude Haiku 5.5, Claude Sonnet 5.5 or GPT-6.2 Sol, and about 1.5 s with Claude Opus 5.5 (`us-west-2`, 2026-11-20). The windows of a batch go at the same time.
+The paste path waits 30 ms after the clipboard write and 50 ms after `Cmd+V`. It waits for activation only when the target app is not in front. With AWS Transcribe and `live_transcript` off, the wait after a dictation is about a quarter of its length, plus about 0.6 s. With `live_transcript` on, only the end of the audio remains after the stop. With AWS Bedrock, one cleanup window took a median of about 0.7 s with Claude Haiku 5.5, Claude Sonnet 5.5 or GPT-6.2 Sol, and about 1.5 s with Claude Opus 5.5 (`us-west-2`, 2026-11-20). The windows of a batch go at the same time.
+
+A measurement on an Apple M2 Pro with Cohere Transcribe 2.0 Nano and `live_transcript` on gave these values (2026-12-10, 16 kHz audio). The text of a dictation of 253 s came 0.7 s after the stop, and a transcription of the recorded file took 9.0 s. For a dictation of 52 s, the times were 1.0 s and 1.7 s. A dictation of 8 s has no gain (0.4 s and 0.3 s). The specification has the complete table.
 
 ---
 

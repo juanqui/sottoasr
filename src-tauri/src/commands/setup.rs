@@ -35,6 +35,13 @@ static UPGRADING: AtomicBool = AtomicBool::new(false);
 /// preparation slot. Like the upgrade's download, it loads nothing.
 static DELETING_PREVIOUS: AtomicBool = AtomicBool::new(false);
 
+/// Whether an operation that ends in a model load holds the preparation
+/// slot: the first download, or a re-download. A background upgrade's
+/// download and a deletion do not count: a loaded model serves meanwhile.
+pub(crate) fn preparing_to_load() -> bool {
+    PREPARING.load(Ordering::SeqCst) && !UPGRADING.load(Ordering::SeqCst) && !DELETING_PREVIOUS.load(Ordering::SeqCst)
+}
+
 /// How long a finished background upgrade waits for a dictation to end
 /// before it leaves the switch to the next start.
 const UPGRADE_IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -79,9 +86,7 @@ pub async fn get_model_status(state: State<'_, AppState>) -> Result<ModelStatus,
     let mut status = model::get_model_status();
     let upgrading = UPGRADING.load(Ordering::SeqCst);
     status.loaded = state.is_model_loaded.load(std::sync::atomic::Ordering::SeqCst);
-    // A background upgrade and a deletion are not "loading": a model serves.
-    status.initializing = state.asr_initializing.load(Ordering::SeqCst)
-        || (PREPARING.load(Ordering::SeqCst) && !upgrading && !DELETING_PREVIOUS.load(Ordering::SeqCst));
+    status.initializing = state.asr_initializing.load(Ordering::SeqCst) || preparing_to_load();
     status.error = state.asr_init_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
     status.notice = model::speech_notice(upgrading);
     // The previous model is unused only while the current one is in memory.
@@ -287,7 +292,7 @@ async fn upgrade(
 }
 
 /// Waits for the app to be Idle, for at most `limit`, so that loading a new
-/// model does not refuse a dictation that is in progress.
+/// model does not hold up a dictation that is in progress.
 async fn wait_until_idle(state: &AppState, limit: std::time::Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
     loop {
@@ -388,9 +393,9 @@ fn report_download_progress(app: &AppHandle) -> Option<tauri::async_runtime::Joi
 }
 
 /// Loads what preparation produced and settles the shared state. Only this
-/// step sets `asr_initializing`, which refuses dictation. When preparation
-/// failed, the engine is not touched and a loaded model stays in use with no
-/// error reported.
+/// step sets `asr_initializing`; a dictation that stops meanwhile waits for
+/// the load. When preparation failed, the engine is not touched and a loaded
+/// model stays in use with no error reported.
 async fn load_prepared<T: Send + 'static>(
     state: &AppState,
     prepared: Result<T, String>,
@@ -753,6 +758,34 @@ mod tests {
         assert_eq!(*notices.finished.lock().unwrap(), [Ok::<(), String>(())]);
         assert!(state.is_model_loaded.load(Ordering::SeqCst));
         assert!(!state.asr_initializing.load(Ordering::SeqCst));
+        assert!(PreparationClaim::take().is_ok(), "the claim is released");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn a_dictation_waits_for_a_download_that_ends_in_a_load() {
+        let state = loaded_state("after the download");
+        state.is_model_loaded.store(false, Ordering::SeqCst);
+        let notices = Quiet::default();
+        let (downloading_tx, downloading) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish) = std::sync::mpsc::channel::<()>();
+        let loading = initialize(&state, &notices, move || {
+            let _ = downloading_tx.send(());
+            finish.recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| "the test never finished the download".to_owned())
+        }, NO_PREVIOUS);
+        let dictation = async {
+            downloading.await.unwrap();
+            let transcribing = crate::pipeline::transcribe_with_deadline(&state, "kept.wav".into(), Vec::new(), 1_000);
+            tokio::pin!(transcribing);
+            // No model is loaded yet: the dictation waits and does not fail.
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(200), &mut transcribing).await.is_err());
+            finish_tx.send(()).unwrap();
+            transcribing.await
+        };
+        let (loaded, transcribed) = tokio::join!(loading, dictation);
+        loaded.unwrap();
+        assert_eq!(transcribed.unwrap().text, "after the download");
         assert!(PreparationClaim::take().is_ok(), "the claim is released");
     }
 

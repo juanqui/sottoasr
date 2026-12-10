@@ -91,6 +91,95 @@ impl QueueGauge {
     }
 }
 
+/// Where the writer moves each chunk after it wrote the chunk to the WAV:
+/// the feed of a live transcription. Nothing is copied.
+pub(crate) struct AudioTap {
+    sender: tokio::sync::mpsc::UnboundedSender<Vec<f32>>,
+    waiting: QueueGauge,
+    truncated: Arc<AtomicBool>,
+}
+
+impl AudioTap {
+    /// Moves `chunk` to the reader. Returns false, and the chunk is gone,
+    /// when the reader is gone or more than `QUEUE_HEADROOM_SECS` of audio
+    /// at `sample_rate` waits for it. The caller then drops the tap: a
+    /// reader that fell behind must not hold a growing part of the recording.
+    pub fn send(&self, chunk: Vec<f32>, sample_rate: u32) -> bool {
+        let samples = chunk.len();
+        if !self.waiting.reserve(samples, sample_rate) {
+            log::warn!("Live transcription fell more than {QUEUE_HEADROOM_SECS} s behind the microphone; it stops for this recording");
+            self.truncated.store(true, Ordering::Release);
+            return false;
+        }
+        if self.sender.send(chunk).is_err() {
+            self.waiting.release(samples);
+            return false;
+        }
+        true
+    }
+
+    /// Samples that wait for the reader.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.waiting.queued()
+    }
+}
+
+/// The reading end of an `AudioTap` before the microphone reported its rate.
+pub(crate) struct TapOutlet {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Vec<f32>>,
+    waiting: QueueGauge,
+    truncated: Arc<AtomicBool>,
+}
+
+impl TapOutlet {
+    pub fn at_rate(self, sample_rate: u32) -> TappedAudio {
+        TappedAudio { receiver: self.receiver, waiting: self.waiting, truncated: self.truncated, sample_rate }
+    }
+}
+
+/// The audio of the recording in progress, chunk by chunk in capture order.
+/// It ends when the writer has written the last chunk, or earlier when the
+/// reader fell behind (`truncated`).
+pub struct TappedAudio {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<Vec<f32>>,
+    waiting: QueueGauge,
+    truncated: Arc<AtomicBool>,
+    pub sample_rate: u32,
+}
+
+impl TappedAudio {
+    /// The next chunk; `None` at the end of the audio.
+    pub async fn recv(&mut self) -> Option<Vec<f32>> {
+        let chunk = self.receiver.recv().await?;
+        self.waiting.release(chunk.len());
+        Some(chunk)
+    }
+
+    /// The next chunk if one waits.
+    pub fn try_recv(&mut self) -> Result<Vec<f32>, tokio::sync::mpsc::error::TryRecvError> {
+        let chunk = self.receiver.try_recv()?;
+        self.waiting.release(chunk.len());
+        Ok(chunk)
+    }
+
+    /// The audio ended before the recording did: the reader fell behind,
+    /// and the writer stopped the feed.
+    pub fn truncated(&self) -> bool {
+        self.truncated.load(Ordering::Acquire)
+    }
+}
+
+pub(crate) fn audio_tap() -> (AudioTap, TapOutlet) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let waiting = QueueGauge::default();
+    let truncated = Arc::new(AtomicBool::new(false));
+    (
+        AudioTap { sender, waiting: waiting.clone(), truncated: Arc::clone(&truncated) },
+        TapOutlet { receiver, waiting, truncated },
+    )
+}
+
 /// How long a live device may deliver nothing before capture is interrupted.
 #[derive(Clone, Copy)]
 struct StallLimits {
@@ -172,10 +261,12 @@ pub(crate) type WriterStart = (
 impl RecordingWriter {
     /// `watchdog` reports a device that stops delivering audio through
     /// `on_error`. Enable it only for real devices: test backends may be slow.
+    /// `tap` receives each chunk after it is in the WAV.
     pub fn start(
         path: PathBuf,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
         watchdog: bool,
+        mut tap: Option<AudioTap>,
     ) -> Result<WriterStart, String> {
         let stall = watchdog.then(stall_limits);
         let mut options = std::fs::OpenOptions::new();
@@ -251,10 +342,13 @@ impl RecordingWriter {
                             dequeued.release(chunk.len());
                             heard_audio = true;
                             last_audio = Instant::now();
-                            for sample in chunk {
+                            for &sample in &chunk {
                                 all_zero &= sample == 0.0;
                                 writer.write_sample(sample).map_err(|e| e.to_string())?;
-                                count += 1;
+                            }
+                            count += chunk.len();
+                            if tap.as_ref().is_some_and(|open| !open.send(chunk, rate)) {
+                                tap = None;
                             }
                         } else if let Some(limits) = stall {
                             let limit = if heard_audio { limits.after_audio } else { limits.before_audio };
@@ -277,6 +371,8 @@ impl RecordingWriter {
                             checkpoint = Instant::now();
                         }
                     }
+                    // The audio is complete: its reader does not wait for the file to close.
+                    drop(tap);
                     // Padding belongs to successful Stop only, never to periodic checkpoints.
                     if stopping.load(Ordering::Acquire) {
                         for _ in 0..(rate as u64 * super::wav::TRAILING_SILENCE_MS as u64 / 1000) {
@@ -353,7 +449,7 @@ mod tests {
         if let Ok(path) = std::env::var(ENV) {
             let path = PathBuf::from(path);
             let (_writer, sender, rate) =
-                RecordingWriter::start(path.clone(), Arc::new(|error| panic!("{error}")), false).unwrap();
+                RecordingWriter::start(path.clone(), Arc::new(|error| panic!("{error}")), false, None).unwrap();
             rate.send(16000).unwrap();
             sender.send(vec![0.25; 32000]).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -390,7 +486,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("recording.wav");
         let (writer, sender, rate) =
-            RecordingWriter::start(path.clone(), Arc::new(|error| panic!("{error}")), false).unwrap();
+            RecordingWriter::start(path.clone(), Arc::new(|error| panic!("{error}")), false, None).unwrap();
         rate.send(16000).unwrap();
         sender.send(vec![0.25; 16000]).unwrap();
         sender.send(vec![0.75, -0.5]).unwrap();
@@ -399,7 +495,7 @@ mod tests {
             WrittenAudio { sample_count: 16002, all_zero: false }
         );
         let bytes = std::fs::read(&path).unwrap();
-        assert!(RecordingWriter::start(path.clone(), Arc::new(|_| {}), false).is_err());
+        assert!(RecordingWriter::start(path.clone(), Arc::new(|_| {}), false, None).is_err());
         assert_eq!(bytes, std::fs::read(&path).unwrap());
         let mut reader = hound::WavReader::open(path).unwrap();
         let samples: Vec<f32> = reader.samples().map(Result::unwrap).collect();
@@ -419,6 +515,7 @@ mod tests {
                     let _ = report.send(error);
                 }),
                 watchdog,
+                None,
             )
             .unwrap();
             rate.send(16000).unwrap();
@@ -434,5 +531,61 @@ mod tests {
             );
             assert!(reports.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn the_tap_gets_the_audio_of_the_file_in_order_and_ends_with_the_recording() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tapped.wav");
+        let (tap, outlet) = audio_tap();
+        let (writer, sender, rate) =
+            RecordingWriter::start(path.clone(), Arc::new(|error| panic!("{error}")), false, Some(tap)).unwrap();
+        rate.send(16000).unwrap();
+        sender.send(vec![0.25; 16000]).unwrap();
+        sender.send(vec![0.75, -0.5]).unwrap();
+        let mut audio = outlet.at_rate(16000);
+        assert_eq!(audio.recv().await.unwrap().len(), 16000, "a chunk arrives while the recording continues");
+        let written = tokio::task::spawn_blocking(move || writer.finish()).await.unwrap().unwrap();
+        assert_eq!(audio.recv().await.unwrap(), [0.75, -0.5]);
+        assert_eq!(audio.recv().await, None, "the end of the recording ends the tap");
+        assert!(!audio.truncated());
+        assert_eq!(written.sample_count, 16002, "the tap got exactly the captured samples");
+        // The stop padding is in the file only.
+        assert_eq!(hound::WavReader::open(path).unwrap().duration(), 16002 + 12000);
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_falls_behind_loses_the_tap_and_the_file_stays_complete() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("behind.wav");
+        let (tap, outlet) = audio_tap();
+        let (writer, sender, rate) =
+            RecordingWriter::start(path.clone(), Arc::new(|error| panic!("{error}")), false, Some(tap)).unwrap();
+        rate.send(16000).unwrap();
+        // Twelve seconds, and nothing reads the tap.
+        for second in 0..12 {
+            sender.send(vec![second as f32 / 100.0; 16000]).unwrap();
+        }
+        let written = tokio::task::spawn_blocking(move || writer.finish()).await.unwrap().unwrap();
+        assert_eq!(written.sample_count, 12 * 16000);
+        assert_eq!(hound::WavReader::open(path).unwrap().duration(), 12 * 16000 + 12000);
+
+        let mut audio = outlet.at_rate(16000);
+        let mut received = 0;
+        while let Some(chunk) = audio.recv().await {
+            received += chunk.len();
+        }
+        assert_eq!(received, QUEUE_HEADROOM_SECS * 16000, "the tap never holds more than its limit");
+        assert!(audio.truncated(), "the reader can tell this end from the end of the recording");
+
+        // A reader that is gone does not stop the recording.
+        let path = directory.path().join("alone.wav");
+        let (tap, outlet) = audio_tap();
+        drop(outlet);
+        let (writer, sender, rate) =
+            RecordingWriter::start(path, Arc::new(|error| panic!("{error}")), false, Some(tap)).unwrap();
+        rate.send(16000).unwrap();
+        sender.send(vec![0.5; 16000]).unwrap();
+        assert_eq!(writer.finish().unwrap().sample_count, 16000);
     }
 }
